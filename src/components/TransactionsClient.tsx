@@ -77,6 +77,7 @@ interface Installment {
   dueYear: number;
   status: string;
   splits: InstallmentSplit[];
+  invoice?: { dueDate: string | Date } | null;
 }
 
 interface TransactionSplit {
@@ -130,12 +131,24 @@ const getInstallmentPurchaseDate = (tx: Transaction, inst: Installment) => {
   };
 };
 
+/**
+ * Mês/ano da fatura em que a parcela é cobrada, igual à tela de Faturas
+ * (que agrupa pelo mês de vencimento da fatura). `dueMonth`/`dueYear` guardam o
+ * mês de referência (início do ciclo), que costuma ser o mês anterior ao vencimento.
+ */
+const getInstallmentInvoiceMonthYear = (inst: Installment) => {
+  if (inst.invoice?.dueDate) {
+    const due = new Date(inst.invoice.dueDate);
+    if (!isNaN(due.getTime())) {
+      return { month: due.getUTCMonth() + 1, year: due.getUTCFullYear() };
+    }
+  }
+  return { month: inst.dueMonth, year: inst.dueYear };
+};
+
 const getInstallmentTargetMonthYear = (tx: Transaction, inst: Installment, showByInvoice: boolean) => {
   if (showByInvoice) {
-    return {
-      month: inst.dueMonth,
-      year: inst.dueYear,
-    };
+    return getInstallmentInvoiceMonthYear(inst);
   }
   return getInstallmentPurchaseDate(tx, inst);
 };
@@ -1278,7 +1291,10 @@ export default function TransactionsClient({
                                         </span>
                                       </div>
                                       <p className="text-body-md font-bold text-on-surface mt-1">R$ {inst.amount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</p>
-                                      <p className="text-[9px] text-on-surface-variant font-medium mt-0.5">Ref: {inst.dueMonth.toString().padStart(2, '0')}/{inst.dueYear}</p>
+                                      <p className="text-[9px] text-on-surface-variant font-medium mt-0.5">{(() => {
+                                        const inv = getInstallmentInvoiceMonthYear(inst);
+                                        return `Fatura: ${inv.month.toString().padStart(2, '0')}/${inv.year}`;
+                                      })()}</p>
                                     </div>
                                     
                                     {inst.splits && inst.splits.length > 0 && (

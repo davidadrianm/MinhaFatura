@@ -90,6 +90,11 @@ async function TransactionsDataWrapper({ userId }: { userId: string }) {
             dueMonth: true,
             dueYear: true,
             status: true,
+            invoice: {
+              select: {
+                dueDate: true
+              }
+            },
             splits: {
               select: {
                 id: true,

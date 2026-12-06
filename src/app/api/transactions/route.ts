@@ -39,6 +39,11 @@ export async function GET(request: Request) {
               include: {
                 debtor: true
               }
+            },
+            invoice: {
+              select: {
+                dueDate: true
+              }
             }
           },
           orderBy: {
