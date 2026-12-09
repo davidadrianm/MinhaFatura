@@ -411,11 +411,13 @@ export function getInvoiceStatus(invoice: {
   closingDate: Date | string;
   dueDate: Date | string;
   paidAt?: Date | string | null;
-}): 'paid' | 'overdue' | 'closed' | 'open' {
+}): 'paid' | 'overdue' | 'due_today' | 'closed' | 'open' {
   if (invoice.status === 'paid' || invoice.paidAt) return 'paid';
 
   const today = todayInAppTz().iso;
-  if (today > utcDateOnly(invoice.dueDate)) return 'overdue';
+  const dueIso = utcDateOnly(invoice.dueDate);
+  if (today > dueIso) return 'overdue';
+  if (today === dueIso) return 'due_today';
   // A fatura fecha no próprio dia do fechamento (compras desse dia já vão para a próxima).
   if (today >= utcDateOnly(invoice.closingDate)) return 'closed';
   return 'open';

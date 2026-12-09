@@ -44,6 +44,14 @@ export async function GET(request: Request) {
               select: {
                 dueDate: true
               }
+            },
+            card: {
+              select: {
+                id: true,
+                name: true,
+                bankName: true,
+                color: true
+              }
             }
           },
           orderBy: {

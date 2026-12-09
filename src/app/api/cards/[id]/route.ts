@@ -28,7 +28,7 @@ export async function DELETE(
         cardId: id,
         OR: [
           { status: 'pending' },
-          { invoice: { status: { in: ['open', 'closed', 'overdue'] } } }
+          { invoice: { status: { in: ['open', 'closed', 'due_today', 'overdue'] } } }
         ]
       }
     });
@@ -45,7 +45,7 @@ export async function DELETE(
     const activeInvoicesCount = await prisma.invoice.count({
       where: {
         cardId: id,
-        status: { in: ['open', 'closed', 'overdue'] },
+        status: { in: ['open', 'closed', 'due_today', 'overdue'] },
         installments: {
           some: {}
         }
@@ -154,6 +154,46 @@ export async function PUT(
     return NextResponse.json({ success: true, card: updatedCard });
   } catch (error) {
     return errorResponse(error, 'Erro ao atualizar cartão');
+  }
+}
+
+export async function PATCH(
+  request: Request,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const user = await requireUser();
+    const { id } = await params;
+
+    const card = await prisma.creditCard.findFirst({
+      where: { id, userId: user.userId },
+    });
+
+    if (!card) {
+      return NextResponse.json({ success: false, error: 'Cartão não encontrado' }, { status: 404 });
+    }
+
+    const body = await request.json().catch(() => ({}));
+    const isActive = body.isActive === false ? false : true;
+
+    // Se o cartão compartilhava limite com um cartão pai que agora está arquivado, remove o vínculo ao reativar.
+    let parentCardId = card.parentCardId;
+    if (isActive && parentCardId) {
+      const parent = await prisma.creditCard.findFirst({
+        where: { id: parentCardId, userId: user.userId, isActive: true },
+        select: { id: true },
+      });
+      if (!parent) parentCardId = null;
+    }
+
+    const updatedCard = await prisma.creditCard.update({
+      where: { id },
+      data: { isActive, parentCardId },
+    });
+
+    return NextResponse.json({ success: true, card: updatedCard });
+  } catch (error) {
+    return errorResponse(error, 'Erro ao atualizar status do cartão');
   }
 }
 

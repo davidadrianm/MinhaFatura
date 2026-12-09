@@ -119,11 +119,15 @@ interface CardWithInvoices {
 
 interface CardsClientProps {
   initialCards: CardWithInvoices[];
+  initialArchivedCards?: CardWithInvoices[];
 }
 
-export default function CardsClient({ initialCards }: CardsClientProps) {
+export default function CardsClient({ initialCards, initialArchivedCards = [] }: CardsClientProps) {
   const { confirm, alert } = useDialog();
   const [cards, setCards] = useState<CardWithInvoices[]>(initialCards);
+  const [archivedCards, setArchivedCards] = useState<CardWithInvoices[]>(initialArchivedCards);
+  const [activeView, setActiveView] = useState<'active' | 'archived'>('active');
+  const [unarchivingId, setUnarchivingId] = useState<string | null>(null);
   const [editingCard, setEditingCard] = useState<CardWithInvoices | null>(null);
   const [name, setName] = useState('');
   const [bankName, setBankName] = useState('Nubank');
@@ -320,7 +324,11 @@ export default function CardsClient({ initialCards }: CardsClientProps) {
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        setCards(cards.filter(c => c.id !== cardId));
+        const archived = cards.find(c => c.id === cardId);
+        setCards(cards.filter(c => c.id !== cardId).map(c => c.parentCardId === cardId ? { ...c, parentCardId: null } : c));
+        if (archived) {
+          setArchivedCards([{ ...archived, parentCardId: null }, ...archivedCards]);
+        }
         if (editingCard?.id === cardId) {
           handleCancelEdit();
         }
@@ -330,6 +338,41 @@ export default function CardsClient({ initialCards }: CardsClientProps) {
       }
     } catch {
       await alert('Erro de conexão.', { type: 'error' });
+    }
+  };
+
+  const handleUnarchiveCard = async (cardId: string) => {
+    const isConfirmed = await confirm('Deseja desarquivar este cartão? Ele voltará a aparecer disponível para novas compras e faturas.', {
+      type: 'confirm',
+      title: 'Desarquivar Cartão',
+      confirmLabel: 'Desarquivar',
+    });
+    if (!isConfirmed) {
+      return;
+    }
+
+    setUnarchivingId(cardId);
+    try {
+      const res = await fetch(`/api/cards/${cardId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isActive: true }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        const restored = archivedCards.find(c => c.id === cardId);
+        setArchivedCards(archivedCards.filter(c => c.id !== cardId));
+        if (restored) {
+          setCards([{ ...restored, parentCardId: data.card?.parentCardId ?? null }, ...cards]);
+        }
+        router.refresh();
+      } else {
+        await alert(data.error || 'Erro ao desarquivar cartão.', { type: 'error' });
+      }
+    } catch {
+      await alert('Erro de conexão.', { type: 'error' });
+    } finally {
+      setUnarchivingId(null);
     }
   };
 
@@ -346,12 +389,137 @@ export default function CardsClient({ initialCards }: CardsClientProps) {
       
       {/* Left/Middle: Cards Grid */}
       <div className="lg:col-span-2 space-y-md">
-        <h3 className="text-body-lg font-body-lg font-bold text-on-surface flex items-center gap-xs">
-          <span className="material-symbols-outlined text-secondary text-2xl">credit_card</span>
-          Cartões Cadastrados ({cards.length})
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-sm">
+          <h3 className="text-body-lg font-body-lg font-bold text-on-surface flex items-center gap-xs">
+            <span className="material-symbols-outlined text-secondary text-2xl">
+              {activeView === 'active' ? 'credit_card' : 'inventory_2'}
+            </span>
+            {activeView === 'active'
+              ? `Cartões Cadastrados (${cards.length})`
+              : `Cartões Arquivados (${archivedCards.length})`}
+          </h3>
 
-        {cards.length === 0 ? (
+          {/* Submenu Ativos / Arquivados */}
+          <div className="inline-flex p-1 bg-surface-container-low border border-outline-variant/30 rounded-xl select-none">
+            <button
+              type="button"
+              onClick={() => setActiveView('active')}
+              className={`px-md py-1.5 rounded-lg text-label-sm font-bold flex items-center gap-xs transition-all cursor-pointer ${
+                activeView === 'active'
+                  ? 'bg-surface-container-lowest text-secondary shadow-sm border border-outline-variant/20'
+                  : 'text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[16px]">credit_card</span>
+              <span>Ativos ({cards.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('archived')}
+              className={`px-md py-1.5 rounded-lg text-label-sm font-bold flex items-center gap-xs transition-all cursor-pointer ${
+                activeView === 'archived'
+                  ? 'bg-surface-container-lowest text-secondary shadow-sm border border-outline-variant/20'
+                  : 'text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[16px]">inventory_2</span>
+              <span>Arquivados ({archivedCards.length})</span>
+            </button>
+          </div>
+        </div>
+
+        {activeView === 'archived' ? (
+          archivedCards.length === 0 ? (
+            <div className="text-center py-20 border border-dashed border-outline-variant bg-surface rounded-xl space-y-3 p-lg">
+              <span className="material-symbols-outlined text-4xl text-on-surface-variant opacity-60">inventory_2</span>
+              <p className="text-body-md text-on-surface-variant font-medium">Nenhum cartão arquivado</p>
+              <p className="text-label-sm text-on-surface-variant max-w-sm mx-auto opacity-70">
+                Quando você arquivar um cartão, ele aparecerá aqui e poderá ser reativado a qualquer momento.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-md">
+              {archivedCards.map((card) => {
+                const cardTheme = getCardStyle(card.bankName, card.brand, card.color);
+                const isRestoring = unarchivingId === card.id;
+                return (
+                  <div
+                    key={card.id}
+                    className="bg-surface-container-lowest rounded-xl p-md shadow-card border border-outline-variant/30 flex flex-col gap-md opacity-90 hover:opacity-100 transition-all"
+                  >
+                    {/* Physical Card Representation (dimmed) */}
+                    <div
+                      className={`${cardTheme.textColorClass} rounded-[16px] p-md aspect-[1.58] flex flex-col justify-between relative overflow-hidden shadow-sm grayscale-[35%]`}
+                      style={cardTheme.bgStyle}
+                    >
+                      <div className="absolute inset-0 opacity-10 bg-[radial-gradient(ellipse_at_top_right,_var(--tw-gradient-stops))] from-white to-transparent pointer-events-none"></div>
+
+                      <div className="flex justify-between items-start z-10 gap-xs">
+                        <span className="text-headline-md font-headline-md font-black tracking-tight">{card.bankName}</span>
+                        <span className={`text-[10px] font-bold border px-2 py-0.5 rounded-full uppercase tracking-wider ${cardTheme.tagBg}`}>
+                          {card.name}
+                        </span>
+                      </div>
+
+                      <div className="z-10 mt-auto">
+                        <div className="mb-xs flex items-center justify-between">
+                          <span className="material-symbols-outlined text-[32px] opacity-80">memory</span>
+                          <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-black/35 text-white border border-white/20">
+                            Arquivado
+                          </span>
+                        </div>
+                        <div className="flex justify-between items-end">
+                          <div className="text-body-md tracking-widest font-mono select-none">
+                            •••• •••• •••• ••••
+                          </div>
+                          {cardTheme.fakeLogo}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Dates & Unarchive Action */}
+                    <div className="flex justify-between items-center px-xs pb-xs gap-sm">
+                      <div className="flex items-center gap-md">
+                        <div className="flex items-center gap-xs">
+                          <span className="material-symbols-outlined text-outline text-[18px]">calendar_today</span>
+                          <div className="flex flex-col">
+                            <span className="text-[9px] text-on-surface-variant uppercase tracking-wider font-semibold">Fechamento</span>
+                            <span className="text-label-sm text-on-surface font-semibold">Dia {card.closingDay}</span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-xs">
+                          <span className="material-symbols-outlined text-outline text-[18px]">event</span>
+                          <div className="flex flex-col">
+                            <span className="text-[9px] text-on-surface-variant uppercase tracking-wider font-semibold">Vencimento</span>
+                            <span className="text-label-sm text-on-surface font-semibold">Dia {card.dueDay}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleUnarchiveCard(card.id)}
+                        disabled={isRestoring}
+                        className="px-md py-1.5 bg-secondary text-on-secondary disabled:opacity-50 rounded-lg text-xs font-bold hover:opacity-90 active:scale-95 transition-all shadow-sm flex items-center gap-xs cursor-pointer shrink-0"
+                        title="Desarquivar Cartão"
+                      >
+                        {isRestoring ? (
+                          <span className="material-symbols-outlined animate-spin text-[16px]">progress_activity</span>
+                        ) : (
+                          <>
+                            <span className="material-symbols-outlined text-[16px]">unarchive</span>
+                            <span>Desarquivar</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : cards.length === 0 ? (
           <div className="text-center py-20 border border-dashed border-outline-variant bg-surface rounded-xl space-y-3 p-lg">
             <span className="material-symbols-outlined text-4xl text-on-surface-variant opacity-60">credit_card</span>
             <p className="text-body-md text-on-surface-variant font-medium">Nenhum cartão cadastrado ainda</p>

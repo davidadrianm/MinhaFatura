@@ -2,6 +2,14 @@
 
 import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
+import {
+  DASHBOARD_BLOCKS,
+  DASHBOARD_HIDDEN_KEY,
+  DASHBOARD_ORDER_KEY,
+  DEFAULT_DASHBOARD_ORDER,
+  parseDashboardHidden,
+  type DashboardBlockId,
+} from '@/lib/dashboard-blocks';
 
 interface UserProfile {
   id: string;
@@ -16,6 +24,7 @@ interface Stats {
   categories: number;
   debtors: number;
   transactions: number;
+  totalLimit?: number;
 }
 
 export default function ProfilePage() {
@@ -29,13 +38,16 @@ export default function ProfilePage() {
   const [currency, setCurrency] = useState('BRL');
   const [centRounding, setCentRounding] = useState('first');
   const [showTxByInvoice, setShowTxByInvoice] = useState(false);
+  const [limitAlertPercent, setLimitAlertPercent] = useState(100);
+  const [hiddenDashboardBlocks, setHiddenDashboardBlocks] = useState<DashboardBlockId[]>([]);
   const [prefSuccess, setPrefSuccess] = useState('');
   const [prefError, setPrefError] = useState('');
 
   // Form states for notification preferences
+  const [notifyInvoiceDue, setNotifyInvoiceDue] = useState(true);
+  const [notifyDebtors, setNotifyDebtors] = useState(true);
   const [notifyInvoiceClose, setNotifyInvoiceClose] = useState(true);
   const [notifyLimitExceeded, setNotifyLimitExceeded] = useState(true);
-  const [notifyMonthlyReport, setNotifyMonthlyReport] = useState(false);
   const [notifSuccess, setNotifSuccess] = useState('');
   const [notifError, setNotifError] = useState('');
 
@@ -86,14 +98,30 @@ export default function ProfilePage() {
       const storedShowTxByInvoice = localStorage.getItem('pref_show_tx_by_invoice');
       if (storedShowTxByInvoice) setShowTxByInvoice(storedShowTxByInvoice === 'true');
 
+      const storedLimitAlert = localStorage.getItem('pref_limit_alert_percent');
+      if (storedLimitAlert) {
+        const parsed = parseInt(storedLimitAlert, 10);
+        if (!isNaN(parsed) && parsed >= 1 && parsed <= 100) {
+          setLimitAlertPercent(parsed);
+        }
+      }
+
+      const storedHiddenBlocks = localStorage.getItem(DASHBOARD_HIDDEN_KEY);
+      if (storedHiddenBlocks !== null) {
+        setHiddenDashboardBlocks(parseDashboardHidden(storedHiddenBlocks));
+      }
+
+      const storedNotifyDue = localStorage.getItem('pref_notify_invoice_due');
+      if (storedNotifyDue !== null) setNotifyInvoiceDue(storedNotifyDue === 'true');
+
+      const storedNotifyDebtors = localStorage.getItem('pref_notify_debtors');
+      if (storedNotifyDebtors !== null) setNotifyDebtors(storedNotifyDebtors === 'true');
+
       const storedNotifyInvoice = localStorage.getItem('pref_notify_invoice_close');
-      if (storedNotifyInvoice) setNotifyInvoiceClose(storedNotifyInvoice === 'true');
+      if (storedNotifyInvoice !== null) setNotifyInvoiceClose(storedNotifyInvoice === 'true');
 
       const storedNotifyLimit = localStorage.getItem('pref_notify_limit_exceeded');
-      if (storedNotifyLimit) setNotifyLimitExceeded(storedNotifyLimit === 'true');
-
-      const storedNotifyReport = localStorage.getItem('pref_notify_monthly_report');
-      if (storedNotifyReport) setNotifyMonthlyReport(storedNotifyReport === 'true');
+      if (storedNotifyLimit !== null) setNotifyLimitExceeded(storedNotifyLimit === 'true');
     }
   }, []);
 
@@ -106,6 +134,14 @@ export default function ProfilePage() {
       localStorage.setItem('pref_currency', currency);
       localStorage.setItem('pref_cent_rounding', centRounding);
       localStorage.setItem('pref_show_tx_by_invoice', showTxByInvoice.toString());
+      localStorage.setItem('pref_limit_alert_percent', limitAlertPercent.toString());
+      const hiddenSerialized = hiddenDashboardBlocks.join(',');
+      localStorage.setItem(DASHBOARD_HIDDEN_KEY, hiddenSerialized);
+      document.cookie = `pref_show_tx_by_invoice=${showTxByInvoice.toString()}; path=/; max-age=${60 * 60 * 24 * 365}; SameSite=Lax`;
+      document.cookie = `pref_limit_alert_percent=${limitAlertPercent.toString()}; path=/; max-age=${60 * 60 * 24 * 365}; SameSite=Lax`;
+      document.cookie = `${DASHBOARD_HIDDEN_KEY}=${encodeURIComponent(hiddenSerialized)}; path=/; max-age=${60 * 60 * 24 * 365}; SameSite=Lax`;
+      window.dispatchEvent(new Event('notifications-prefs-updated'));
+      router.refresh();
       setPrefSuccess('Parâmetros de preferências salvos com sucesso!');
       setTimeout(() => setPrefSuccess(''), 3000);
     } catch {
@@ -119,9 +155,11 @@ export default function ProfilePage() {
     setNotifError('');
 
     try {
+      localStorage.setItem('pref_notify_invoice_due', notifyInvoiceDue.toString());
+      localStorage.setItem('pref_notify_debtors', notifyDebtors.toString());
       localStorage.setItem('pref_notify_invoice_close', notifyInvoiceClose.toString());
       localStorage.setItem('pref_notify_limit_exceeded', notifyLimitExceeded.toString());
-      localStorage.setItem('pref_notify_monthly_report', notifyMonthlyReport.toString());
+      window.dispatchEvent(new Event('notifications-prefs-updated'));
       setNotifSuccess('Configurações de notificações salvas com sucesso!');
       setTimeout(() => setNotifSuccess(''), 3000);
     } catch {
@@ -728,10 +766,130 @@ export default function ProfilePage() {
                         <div>
                           <span className="block text-label-md font-bold text-on-surface">Mostrar transações conforme fatura</span>
                           <span className="block text-label-sm text-on-surface-variant mt-xs">
-                            Quando ativo, a janela de transações exibirá as transações conforme estão na fatura em que a parcela vence, e não filtradas apenas pelo mês de compra.
+                            Quando ativo, todas as telas do sistema (Resumo, Transações e Gastos Compartilhados) exibirão as parcelas conforme a fatura em que vencem, e não filtradas apenas pelo mês de compra.
                           </span>
                         </div>
                       </label>
+
+                      {/* Aviso de limite utilizado (régua com porcentagem em cima e valor embaixo) */}
+                      <div className="p-md bg-surface-container-low/40 border border-outline-variant/20 rounded-xl space-y-sm">
+                        <div className="flex items-start justify-between gap-sm">
+                          <div>
+                            <span className="block text-label-md font-bold text-on-surface">Aviso de Limite Utilizado</span>
+                            <span className="block text-label-sm text-on-surface-variant mt-xs">
+                              Destaca o &quot;Total Utilizado&quot; em vermelho com ícone de atenção no Resumo quando o comprometimento ultrapassar o limite definido abaixo.
+                            </span>
+                          </div>
+                          <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-extrabold shrink-0 ${
+                            limitAlertPercent >= 100
+                              ? 'bg-surface-container-high text-on-surface-variant border-outline-variant/30'
+                              : 'bg-rose-500/15 text-rose-500 border-rose-500/25'
+                          }`}>
+                            <span className="material-symbols-outlined text-[15px]">
+                              {limitAlertPercent >= 100 ? 'notifications_off' : 'warning'}
+                            </span>
+                            {limitAlertPercent >= 100 ? 'Desativado' : `${limitAlertPercent}%`}
+                          </span>
+                        </div>
+
+                        {/* Régua: porcentagem em cima, slider no meio, valor em R$ embaixo */}
+                        <div className="pt-xs space-y-xs select-none">
+                          <div className="flex items-baseline justify-between text-[11px] font-bold text-on-surface-variant">
+                            <span>1%</span>
+                            <span className="text-body-md font-extrabold text-secondary">
+                              {limitAlertPercent >= 100 ? '100% (Desativado)' : `${limitAlertPercent}% do limite total`}
+                            </span>
+                            <span>100%</span>
+                          </div>
+
+                          <input
+                            type="range"
+                            min={1}
+                            max={100}
+                            step={1}
+                            value={limitAlertPercent}
+                            onChange={(e) => setLimitAlertPercent(parseInt(e.target.value, 10))}
+                            aria-label="Porcentagem de aviso de limite utilizado"
+                            className="w-full h-2 rounded-full appearance-none cursor-pointer accent-secondary"
+                            style={{
+                              background: `linear-gradient(to right, #7c3aed 0%, #f43f5e ${limitAlertPercent}%, rgba(148, 163, 184, 0.25) ${limitAlertPercent}%, rgba(148, 163, 184, 0.25) 100%)`,
+                            }}
+                          />
+
+                          <div className="flex items-center justify-between text-[11px] text-on-surface-variant font-medium">
+                            <span>R$ 0,00</span>
+                            <span className="text-label-md font-extrabold text-on-surface">
+                              R$ {(((stats?.totalLimit ?? 0) * limitAlertPercent) / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </span>
+                            <span>
+                              R$ {(stats?.totalLimit ?? 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Blocos visíveis na tela de Resumo */}
+                      <div className="p-md bg-surface-container-low/40 border border-outline-variant/20 rounded-xl space-y-sm">
+                        <div className="flex flex-wrap items-start justify-between gap-sm">
+                          <div>
+                            <span className="block text-label-md font-bold text-on-surface">Blocos do Resumo</span>
+                            <span className="block text-label-sm text-on-surface-variant mt-xs">
+                              Escolha quais blocos aparecem na tela de Resumo. Você também pode clicar e arrastar os blocos diretamente no Resumo para reorganizá-los.
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const defaultOrder = DEFAULT_DASHBOARD_ORDER.join(',');
+                              localStorage.setItem(DASHBOARD_ORDER_KEY, defaultOrder);
+                              document.cookie = `${DASHBOARD_ORDER_KEY}=${encodeURIComponent(defaultOrder)}; path=/; max-age=${60 * 60 * 24 * 365}; SameSite=Lax`;
+                              router.refresh();
+                              setPrefSuccess('Ordem padrão dos blocos do Resumo restaurada!');
+                              setTimeout(() => setPrefSuccess(''), 3000);
+                            }}
+                            className="px-sm py-1.5 rounded-lg bg-surface-container-high hover:bg-surface-dim text-on-surface-variant hover:text-secondary text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+                          >
+                            <span className="material-symbols-outlined text-[15px]">restart_alt</span>
+                            <span>Restaurar ordem</span>
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-xs pt-xs">
+                          {DASHBOARD_BLOCKS.map((block) => {
+                            const isVisible = !hiddenDashboardBlocks.includes(block.id);
+                            return (
+                              <label
+                                key={block.id}
+                                className="flex items-start gap-sm p-sm bg-surface-container-lowest/70 border border-outline-variant/20 rounded-lg cursor-pointer select-none hover:border-secondary/35 transition-colors"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isVisible}
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      setHiddenDashboardBlocks((prev) => prev.filter((id) => id !== block.id));
+                                    } else {
+                                      setHiddenDashboardBlocks((prev) =>
+                                        prev.includes(block.id) ? prev : [...prev, block.id]
+                                      );
+                                    }
+                                  }}
+                                  className="h-4 w-4 accent-secondary shrink-0 mt-0.5"
+                                />
+                                <div className="min-w-0">
+                                  <span className="flex items-center gap-1 text-label-md font-bold text-on-surface">
+                                    <span className="material-symbols-outlined text-[16px] text-secondary">{block.icon}</span>
+                                    {block.label}
+                                  </span>
+                                  <span className="block text-[11px] text-on-surface-variant mt-0.5">
+                                    {block.description}
+                                  </span>
+                                </div>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
                     </div>
 
                   <div className="flex justify-end pt-md border-t border-outline-variant/10">
@@ -751,7 +909,7 @@ export default function ProfilePage() {
                 <form onSubmit={handleSaveNotifications} className="space-y-md animate-fade-in">
                   <div className="space-y-1">
                     <h4 className="text-body-lg font-bold text-on-surface">Notificações e Alertas</h4>
-                    <p className="text-label-md text-on-surface-variant">Ative lembretes automáticos e relatórios mensais por e-mail.</p>
+                    <p className="text-label-md text-on-surface-variant">Escolha quais alertas deseja receber no sininho de notificações do sistema.</p>
                   </div>
 
                   {notifSuccess && (
@@ -769,6 +927,34 @@ export default function ProfilePage() {
                   )}
 
                   <div className="space-y-sm pt-sm">
+                    {/* Alerta de Vencimento */}
+                    <label className="flex items-center gap-sm p-sm bg-surface-container-low/40 border border-outline-variant/20 rounded-xl cursor-pointer select-none hover:bg-surface-container-low transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={notifyInvoiceDue}
+                        onChange={(e) => setNotifyInvoiceDue(e.target.checked)}
+                        className="h-5 w-5 accent-secondary shrink-0"
+                      />
+                      <div>
+                        <span className="block text-label-md font-bold text-on-surface">Vencimento de Faturas</span>
+                        <span className="block text-label-sm text-on-surface-variant mt-xs">Avisar 1 dia antes do vencimento, no dia do vencimento (se ainda não paga) e quando vencer.</span>
+                      </div>
+                    </label>
+
+                    {/* Alerta de Devedores */}
+                    <label className="flex items-center gap-sm p-sm bg-surface-container-low/40 border border-outline-variant/20 rounded-xl cursor-pointer select-none hover:bg-surface-container-low transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={notifyDebtors}
+                        onChange={(e) => setNotifyDebtors(e.target.checked)}
+                        className="h-5 w-5 accent-secondary shrink-0"
+                      />
+                      <div>
+                        <span className="block text-label-md font-bold text-on-surface">Devedores Pendentes no Vencimento</span>
+                        <span className="block text-label-sm text-on-surface-variant mt-xs">Notificar sobre pessoas que ainda não tiveram o pagamento marcado como recebido até o vencimento da fatura.</span>
+                      </div>
+                    </label>
+
                     {/* Alerta de Fechamento */}
                     <label className="flex items-center gap-sm p-sm bg-surface-container-low/40 border border-outline-variant/20 rounded-xl cursor-pointer select-none hover:bg-surface-container-low transition-colors">
                       <input
@@ -778,8 +964,8 @@ export default function ProfilePage() {
                         className="h-5 w-5 accent-secondary shrink-0"
                       />
                       <div>
-                        <span className="block text-label-md font-bold text-on-surface">Lembrete de Fechamento de Faturas</span>
-                        <span className="block text-label-sm text-on-surface-variant mt-xs">Avisar por e-mail 3 dias antes do fechamento de faturas de qualquer cartão.</span>
+                        <span className="block text-label-md font-bold text-on-surface">Fechamento de Faturas</span>
+                        <span className="block text-label-sm text-on-surface-variant mt-xs">Avisar no dia do fechamento de cada cartão.</span>
                       </div>
                     </label>
 
@@ -792,22 +978,8 @@ export default function ProfilePage() {
                         className="h-5 w-5 accent-secondary shrink-0"
                       />
                       <div>
-                        <span className="block text-label-md font-bold text-on-surface">Alerta de Limite de Gastos</span>
-                        <span className="block text-label-sm text-on-surface-variant mt-xs">Notificar caso a fatura acumulada atinja 85% do limite disponível no cartão.</span>
-                      </div>
-                    </label>
-
-                    {/* Relatório Consolidado */}
-                    <label className="flex items-center gap-sm p-sm bg-surface-container-low/40 border border-outline-variant/20 rounded-xl cursor-pointer select-none hover:bg-surface-container-low transition-colors">
-                      <input
-                        type="checkbox"
-                        checked={notifyMonthlyReport}
-                        onChange={(e) => setNotifyMonthlyReport(e.target.checked)}
-                        className="h-5 w-5 accent-secondary shrink-0"
-                      />
-                      <div>
-                        <span className="block text-label-md font-bold text-on-surface">Relatório Mensal Consolidado</span>
-                        <span className="block text-label-sm text-on-surface-variant mt-xs">Enviar por e-mail um resumo visual e análise de gastos ao fim de cada mês.</span>
+                        <span className="block text-label-md font-bold text-on-surface">Alerta de Limite Utilizado</span>
+                        <span className="block text-label-sm text-on-surface-variant mt-xs">Notificar quando o comprometimento do limite ultrapassar a porcentagem configurada na régua.</span>
                       </div>
                     </label>
                   </div>

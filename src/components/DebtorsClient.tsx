@@ -1,9 +1,10 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import MonthPicker from './MonthPicker';
 import { useDialog } from './DialogProvider';
+import { getInstallmentTargetMonthYear, SHOW_TX_BY_INVOICE_KEY } from '@/lib/installment-date';
 
 
 
@@ -39,6 +40,8 @@ interface TransactionDetail {
   purchaseDate: string;
   installmentsCount: number;
   installmentStart?: number;
+  recurrenceType?: string;
+  recurrencePeriod?: string;
 }
 
 interface CardDetail {
@@ -60,6 +63,7 @@ interface InstallmentDetail {
   invoice?: {
     referenceMonth: number;
     referenceYear: number;
+    dueDate: string;
   } | null;
 }
 
@@ -74,14 +78,25 @@ interface Debtor {
 
 interface DebtorsClientProps {
   initialDebtors: Debtor[];
+  initialShowByInvoice?: boolean;
 }
 
-export default function DebtorsClient({ initialDebtors }: DebtorsClientProps) {
+export default function DebtorsClient({ initialDebtors, initialShowByInvoice = false }: DebtorsClientProps) {
   const { confirm, alert } = useDialog();
   const [debtors, setDebtors] = useState<Debtor[]>(initialDebtors);
+  const [showTxByInvoice, setShowTxByInvoice] = useState(initialShowByInvoice);
   const [selectedDebtorId, setSelectedDebtorId] = useState<string | null>(
     initialDebtors[0]?.id || null
   );
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const stored = localStorage.getItem(SHOW_TX_BY_INVOICE_KEY);
+      if (stored !== null) {
+        setShowTxByInvoice(stored === 'true');
+      }
+    }
+  }, []);
   
   const [name, setName] = useState('');
   const [loading, setLoading] = useState(false);
@@ -94,16 +109,7 @@ export default function DebtorsClient({ initialDebtors }: DebtorsClientProps) {
   const [filterMonth, setFilterMonth] = useState('this-month');
 
   const getInstallmentDisplayDate = (inst: InstallmentDetail) => {
-    // Calendar purchase date
-    const startNum = inst.transaction.installmentStart || 1;
-    const i = inst.installmentNumber - startNum + 1;
-    const [pYear, pMonth, pDay] = inst.transaction.purchaseDate.split('-').map(Number);
-    const date = new Date(Date.UTC(pYear, pMonth - 1, pDay));
-    date.setUTCMonth(date.getUTCMonth() + (i - 1));
-    const month = date.getUTCMonth() + 1;
-    const year = date.getUTCFullYear();
-
-    return { month, year };
+    return getInstallmentTargetMonthYear(inst.transaction, inst, showTxByInvoice);
   };
 
   const router = useRouter();
@@ -221,6 +227,7 @@ export default function DebtorsClient({ initialDebtors }: DebtorsClientProps) {
           }
           return d;
         }));
+        window.dispatchEvent(new Event('notifications-prefs-updated'));
         router.refresh();
       } else {
         await alert(data.error || 'Erro ao alterar status.', { type: 'error' });
@@ -563,11 +570,15 @@ export default function DebtorsClient({ initialDebtors }: DebtorsClientProps) {
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-[2px] text-[10px] text-on-surface-variant font-semibold mt-0.5">
                             <span className="text-on-surface-variant">{inst.card.name}</span>
                             <span>•</span>
-                            <span>Parc {inst.installmentNumber}/{inst.transaction.installmentsCount}</span>
+                            <span>
+                              {inst.transaction.recurrenceType === 'fixed' || inst.transaction.recurrenceType === 'fixed_ended'
+                                ? 'Mensal Recorrente'
+                                : `Parc ${inst.installmentNumber}/${inst.transaction.installmentsCount}`}
+                            </span>
                             <span>•</span>
                             <span className="flex items-center gap-[2px]">
                               <span className="material-symbols-outlined text-[12px]">calendar_month</span>
-                              Ref: {(() => {
+                              {showTxByInvoice ? 'Fatura' : 'Ref'}: {(() => {
                                 const { month, year } = getInstallmentDisplayDate(inst);
                                 return `${getMonthName(month)}/${year}`;
                               })()}

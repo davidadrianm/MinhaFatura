@@ -8,6 +8,12 @@ import CustomSelect, { SelectOption } from './CustomSelect';
 import MonthPicker from './MonthPicker';
 import DatePicker from './DatePicker';
 import { formatCalendarDate } from '@/lib/date-utils';
+import {
+  getInstallmentCalendarDate,
+  getInstallmentInvoiceMonthYear,
+  getInstallmentTargetMonthYear,
+  SHOW_TX_BY_INVOICE_KEY,
+} from '@/lib/installment-date';
 
 interface CardOption {
   id: string;
@@ -78,6 +84,7 @@ interface Installment {
   status: string;
   splits: InstallmentSplit[];
   invoice?: { dueDate: string | Date } | null;
+  card?: CardOption;
 }
 
 interface TransactionSplit {
@@ -102,62 +109,12 @@ interface Transaction {
   installments: Installment[];
 }
 
-const getInstallmentPurchaseDate = (tx: Transaction, inst: Installment) => {
-  const isFixed = tx.recurrenceType === 'fixed' || tx.recurrenceType === 'fixed_ended';
-  if (isFixed) {
-    return {
-      month: inst.dueMonth,
-      year: inst.dueYear
-    };
-  }
-
-  const i = inst.installmentNumber - (tx.installmentStart || 1) + 1;
-  const [year, month, day] = tx.purchaseDate.split('-').map(Number);
-  const instDate = new Date(Date.UTC(year, month - 1, day));
-  
-  if (tx.recurrencePeriod === 'daily') {
-    instDate.setUTCDate(instDate.getUTCDate() + (i - 1));
-  } else if (tx.recurrencePeriod === 'weekly') {
-    instDate.setUTCDate(instDate.getUTCDate() + (i - 1) * 7);
-  } else if (tx.recurrencePeriod === 'biweekly') {
-    instDate.setUTCDate(instDate.getUTCDate() + (i - 1) * 15);
-  } else { // monthly
-    instDate.setUTCMonth(instDate.getUTCMonth() + (i - 1));
-  }
-
-  return {
-    month: instDate.getUTCMonth() + 1,
-    year: instDate.getUTCFullYear()
-  };
-};
-
-/**
- * Mês/ano da fatura em que a parcela é cobrada, igual à tela de Faturas
- * (que agrupa pelo mês de vencimento da fatura). `dueMonth`/`dueYear` guardam o
- * mês de referência (início do ciclo), que costuma ser o mês anterior ao vencimento.
- */
-const getInstallmentInvoiceMonthYear = (inst: Installment) => {
-  if (inst.invoice?.dueDate) {
-    const due = new Date(inst.invoice.dueDate);
-    if (!isNaN(due.getTime())) {
-      return { month: due.getUTCMonth() + 1, year: due.getUTCFullYear() };
-    }
-  }
-  return { month: inst.dueMonth, year: inst.dueYear };
-};
-
-const getInstallmentTargetMonthYear = (tx: Transaction, inst: Installment, showByInvoice: boolean) => {
-  if (showByInvoice) {
-    return getInstallmentInvoiceMonthYear(inst);
-  }
-  return getInstallmentPurchaseDate(tx, inst);
-};
-
 interface TransactionsClientProps {
   initialTransactions: Transaction[];
   cards: CardOption[];
   categories: CategoryOption[];
   debtors: DebtorOption[];
+  initialShowByInvoice?: boolean;
 }
 
 export default function TransactionsClient({
@@ -165,6 +122,7 @@ export default function TransactionsClient({
   cards,
   categories,
   debtors,
+  initialShowByInvoice = false,
 }: TransactionsClientProps) {
   const { confirm, alert } = useDialog();
   const filterCardOptions: SelectOption[] = [
@@ -211,7 +169,7 @@ export default function TransactionsClient({
   const [transactions, setTransactions] = useState<Transaction[]>(initialTransactions);
   const [isOpen, setIsOpen] = useState(false); // Modal state
   const [mounted, setMounted] = useState(false);
-  const [showTxByInvoice, setShowTxByInvoice] = useState(false);
+  const [showTxByInvoice, setShowTxByInvoice] = useState(initialShowByInvoice);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [txToDelete, setTxToDelete] = useState<Transaction | null>(null);
   const [txToEdit, setTxToEdit] = useState<Transaction | null>(null);
@@ -221,7 +179,7 @@ export default function TransactionsClient({
   useEffect(() => {
     setMounted(true);
     if (typeof window !== 'undefined') {
-      const stored = localStorage.getItem('pref_show_tx_by_invoice');
+      const stored = localStorage.getItem(SHOW_TX_BY_INVOICE_KEY);
       if (stored !== null) {
         setShowTxByInvoice(stored === 'true');
       }
@@ -329,19 +287,8 @@ export default function TransactionsClient({
         if (inst) {
           amountVal = inst.amount;
           statusText = inst.status === 'paid' ? 'Pago' : 'Pendente';
-          if (tx.recurrenceType && tx.recurrenceType !== 'none') {
-            const iIdx = inst.installmentNumber - (tx.installmentStart || 1) + 1;
-            const [year, month, day] = tx.purchaseDate.split('-').map(Number);
-            const instDate = new Date(Date.UTC(year, month - 1, day));
-            if (tx.recurrencePeriod === 'daily') {
-              instDate.setUTCDate(instDate.getUTCDate() + (iIdx - 1));
-            } else if (tx.recurrencePeriod === 'weekly') {
-              instDate.setUTCDate(instDate.getUTCDate() + (iIdx - 1) * 7);
-            } else if (tx.recurrencePeriod === 'biweekly') {
-              instDate.setUTCDate(instDate.getUTCDate() + (iIdx - 1) * 15);
-            } else { // monthly
-              instDate.setUTCMonth(instDate.getUTCMonth() + (iIdx - 1));
-            }
+          if (tx.recurrenceType && tx.recurrenceType !== 'none' && tx.recurrenceType !== 'installments') {
+            const instDate = getInstallmentCalendarDate(tx, inst.installmentNumber);
             dateStr = formatCalendarDate(instDate.toISOString().split('T')[0]);
           }
         }
@@ -555,7 +502,7 @@ export default function TransactionsClient({
         setIsOpen(false); // Fecha o modal
         
         // Atualiza a lista em segundo plano sem bloquear a interface (finally block)
-        fetch(`/api/transactions?cardId=${filterCard}&categoryId=${filterCategory}`)
+        fetch('/api/transactions')
           .then(res => res.json())
           .then(data => {
             if (data.success) {
@@ -587,7 +534,7 @@ export default function TransactionsClient({
     let amountVal = tx.amountTotal;
     let initialSplits = tx.splits || [];
     
-    if (filter && tx.recurrenceType === 'installments') {
+    if (filter && tx.recurrenceType && tx.recurrenceType !== 'none') {
       const inst = tx.installments?.find(
         i => {
           const instPurchase = getInstallmentTargetMonthYear(tx, i, showTxByInvoice);
@@ -615,6 +562,7 @@ export default function TransactionsClient({
     
     let displayDate = tx.purchaseDate;
     let initialInstallmentStart = tx.installmentStart || 1;
+    let initialCardId = tx.card.id;
     if (filter && tx.recurrenceType && tx.recurrenceType !== 'none') {
       const inst = tx.installments?.find(
         i => {
@@ -623,25 +571,14 @@ export default function TransactionsClient({
         }
       );
       if (inst) {
-        const i = inst.installmentNumber - (tx.installmentStart || 1) + 1;
-        const [year, month, day] = tx.purchaseDate.split('-').map(Number);
-        const instDate = new Date(Date.UTC(year, month - 1, day));
-        
-        if (tx.recurrencePeriod === 'daily') {
-          instDate.setUTCDate(instDate.getUTCDate() + (i - 1));
-        } else if (tx.recurrencePeriod === 'weekly') {
-          instDate.setUTCDate(instDate.getUTCDate() + (i - 1) * 7);
-        } else if (tx.recurrencePeriod === 'biweekly') {
-          instDate.setUTCDate(instDate.getUTCDate() + (i - 1) * 15);
-        } else { // monthly
-          instDate.setUTCMonth(instDate.getUTCMonth() + (i - 1));
-        }
+        if (inst.card?.id) initialCardId = inst.card.id;
+        const instDate = getInstallmentCalendarDate(tx, inst.installmentNumber);
         displayDate = instDate.toISOString().split('T')[0];
         initialInstallmentStart = inst.installmentNumber;
       }
     }
     setPurchaseDate(displayDate);
-    setCardId(tx.card.id);
+    setCardId(initialCardId);
     setCategoryId(tx.category.id);
     setNotes(tx.notes || '');
     
@@ -738,6 +675,14 @@ export default function TransactionsClient({
       const payload = {
         ...dataToSend,
         selectedMonth: filter?.month,
+        installmentId: (() => {
+          const t = transactions.find((x) => x.id === txId);
+          if (!filter || !t) return undefined;
+          return t.installments?.find((i) => {
+            const m = getInstallmentTargetMonthYear(t, i, showTxByInvoice);
+            return m.month === filter.month && m.year === filter.year;
+          })?.id;
+        })(),
         selectedYear: filter?.year,
       };
 
@@ -759,7 +704,7 @@ export default function TransactionsClient({
         setPendingEditData(null);
 
         // Atualiza a lista em segundo plano de forma não-bloqueante
-        fetch(`/api/transactions?cardId=${filterCard}&categoryId=${filterCategory}`)
+        fetch('/api/transactions')
           .then(res => res.json())
           .then(data => {
             if (data.success) {
@@ -805,6 +750,13 @@ export default function TransactionsClient({
       let url = `/api/transactions/${txId}?type=${type}`;
       if (type === 'future' && month && year) {
         url += `&month=${month}&year=${year}`;
+        const t = transactions.find((x) => x.id === txId);
+        const f = getFilterMonthYear(filterMonth);
+        const instId = t && f ? t.installments?.find((i) => {
+          const m = getInstallmentTargetMonthYear(t, i, showTxByInvoice);
+          return m.month === f.month && m.year === f.year;
+        })?.id : undefined;
+        if (instId) url += `&installmentId=${instId}`;
       }
 
       const res = await fetch(url, {
@@ -817,7 +769,7 @@ export default function TransactionsClient({
           router.refresh();
         } else {
           // Se deletou parcelas futuras, busca a lista atualizada em segundo plano
-          fetch(`/api/transactions?cardId=${filterCard}&categoryId=${filterCategory}`)
+          fetch('/api/transactions')
             .then(res => res.json())
             .then(data => {
               if (data.success) {
@@ -850,13 +802,23 @@ export default function TransactionsClient({
   };
 
   const filteredTransactions = transactions.filter((tx) => {
+    const filter = getFilterMonthYear(filterMonth);
     const matchesSearch = tx.description.toLowerCase().includes(search.toLowerCase()) || 
       (tx.notes && tx.notes.toLowerCase().includes(search.toLowerCase()));
-    const matchesCard = filterCard === 'all' || tx.card.id === filterCard;
+    const matchesCard = (() => {
+      if (filterCard === 'all') return true;
+      if (filter && tx.installments) {
+        const inst = tx.installments.find((i) => {
+          const m = getInstallmentTargetMonthYear(tx, i, showTxByInvoice);
+          return m.month === filter.month && m.year === filter.year;
+        });
+        if (inst?.card) return inst.card.id === filterCard;
+      }
+      return tx.card.id === filterCard || (tx.installments?.some((i) => i.card?.id === filterCard) ?? false);
+    })();
     const matchesCategory = filterCategory === 'all' || tx.category.id === filterCategory;
     
     // Month Filter Logic based on calendar/purchase date or invoice reference month
-    const filter = getFilterMonthYear(filterMonth);
     const matchesMonth = !filter || (tx.installments && tx.installments.some(
       (inst) => {
         const instPurchase = getInstallmentTargetMonthYear(tx, inst, showTxByInvoice);
@@ -1082,7 +1044,7 @@ export default function TransactionsClient({
                       <td className="py-md px-md whitespace-nowrap text-on-surface-variant font-medium">
                         {(() => {
                           const filter = getFilterMonthYear(filterMonth);
-                          if (filter && tx.recurrenceType && tx.recurrenceType !== 'none') {
+                          if (filter && tx.recurrenceType && tx.recurrenceType !== 'none' && tx.recurrenceType !== 'installments') {
                             const inst = tx.installments?.find(
                               i => {
                                 const instPurchase = getInstallmentTargetMonthYear(tx, i, showTxByInvoice);
@@ -1090,18 +1052,7 @@ export default function TransactionsClient({
                               }
                             );
                             if (inst) {
-                              const iIdx = inst.installmentNumber - (tx.installmentStart || 1) + 1;
-                              const [year, month, day] = tx.purchaseDate.split('-').map(Number);
-                              const instDate = new Date(Date.UTC(year, month - 1, day));
-                              if (tx.recurrencePeriod === 'daily') {
-                                instDate.setUTCDate(instDate.getUTCDate() + (iIdx - 1));
-                              } else if (tx.recurrencePeriod === 'weekly') {
-                                instDate.setUTCDate(instDate.getUTCDate() + (iIdx - 1) * 7);
-                              } else if (tx.recurrencePeriod === 'biweekly') {
-                                instDate.setUTCDate(instDate.getUTCDate() + (iIdx - 1) * 15);
-                              } else { // monthly
-                                instDate.setUTCMonth(instDate.getUTCMonth() + (iIdx - 1));
-                              }
+                              const instDate = getInstallmentCalendarDate(tx, inst.installmentNumber);
                               return formatCalendarDate(instDate.toISOString().split('T')[0]);
                             }
                           }
@@ -1127,15 +1078,27 @@ export default function TransactionsClient({
                         </span>
                       </td>
                       <td className="py-md px-md whitespace-nowrap">
-                        <span className="inline-flex items-center gap-xs px-2 py-1 rounded-md bg-surface-container text-on-surface-variant text-[10px] font-bold border border-outline-variant/30 select-none uppercase">
-                          <span 
-                            className="material-symbols-outlined text-[14px]"
-                            style={{ color: tx.card.color || bankPresets[tx.card.bankName] || '#712ae2' }}
-                          >
-                            credit_card
-                          </span>
-                          {tx.card.name}
-                        </span>
+                        {(() => {
+                          const filter = getFilterMonthYear(filterMonth);
+                          const inst = filter
+                            ? tx.installments?.find((i) => {
+                                const m = getInstallmentTargetMonthYear(tx, i, showTxByInvoice);
+                                return m.month === filter.month && m.year === filter.year;
+                              })
+                            : undefined;
+                          const displayCard = inst?.card || tx.card;
+                          return (
+                            <span className="inline-flex items-center gap-xs px-2 py-1 rounded-md bg-surface-container text-on-surface-variant text-[10px] font-bold border border-outline-variant/30 select-none uppercase">
+                              <span 
+                                className="material-symbols-outlined text-[14px]"
+                                style={{ color: displayCard.color || bankPresets[displayCard.bankName] || '#712ae2' }}
+                              >
+                                credit_card
+                              </span>
+                              {displayCard.name}
+                            </span>
+                          );
+                        })()}
                       </td>
                       <td className="py-md px-md text-center whitespace-nowrap">
                         {getTransactionTypeBadge(tx)}
@@ -1413,7 +1376,7 @@ export default function TransactionsClient({
                       value={cardId}
                       onChange={setCardId}
                       placeholder={cards.length === 0 ? 'Nenhum cartão' : 'Selecione um cartão'}
-                      disabled={cards.length === 0}
+                      disabled={cards.length === 0 || (txToEdit !== null && txToEdit.recurrenceType === 'installments')}
                     />
                   </div>
 

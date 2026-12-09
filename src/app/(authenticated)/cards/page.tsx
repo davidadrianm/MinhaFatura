@@ -24,13 +24,19 @@ export default async function CardsPage() {
 async function CardsDataWrapper({ userId }: { userId: string }) {
   const user = { userId };
 
-  // Busca os cartões ativos do usuário
-  const cards = await prisma.creditCard.findMany({
-    where: { userId: user.userId, isActive: true },
-    orderBy: { createdAt: 'desc' }
-  });
+  // Busca os cartões ativos e arquivados do usuário em paralelo
+  const [cards, archivedCards] = await Promise.all([
+    prisma.creditCard.findMany({
+      where: { userId: user.userId, isActive: true },
+      orderBy: { createdAt: 'desc' }
+    }),
+    prisma.creditCard.findMany({
+      where: { userId: user.userId, isActive: false },
+      orderBy: { updatedAt: 'desc' }
+    })
+  ]);
 
-  // Calcula o limite utilizado real de cada cartão individualmente
+  // Calcula o limite utilizado real de cada cartão ativo individualmente
   const cardsWithAdjustedInvoices = await Promise.all(
     cards.map(async (card) => {
       const usedLimit = await calculateUsedLimit(user.userId, card.id);
@@ -43,5 +49,15 @@ async function CardsDataWrapper({ userId }: { userId: string }) {
     })
   );
 
-  return <CardsClient initialCards={cardsWithAdjustedInvoices} />;
+  const archivedWithEmptyInvoices = archivedCards.map((card) => ({
+    ...card,
+    invoices: [{ totalAmount: 0 }],
+  }));
+
+  return (
+    <CardsClient
+      initialCards={cardsWithAdjustedInvoices}
+      initialArchivedCards={archivedWithEmptyInvoices}
+    />
+  );
 }

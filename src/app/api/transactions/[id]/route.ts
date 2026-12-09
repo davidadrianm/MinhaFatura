@@ -4,14 +4,14 @@ import { requireUser } from '@/lib/auth';
 import {
   addPeriod,
   calculateInvoiceDate,
-  createInstallmentsForTransaction,
   ensureRecurringTransactions,
   getOrCreateInvoice,
   recalculateInvoices,
   splitStatusFrom,
   TX_OPTIONS,
 } from '@/lib/invoice-utils';
-import { installmentShare, roundMoney } from '@/lib/money';
+import { installmentShare, roundMoney, sumMoney } from '@/lib/money';
+import { utcDateOnly } from '@/lib/date-utils';
 import {
   errorResponse,
   parseDateOnly,
@@ -63,6 +63,7 @@ export async function PUT(
     const splitsInput = parseSplits(body.splits, amountInput);
     const purchaseDateInput = body.purchaseDate ? parseDateOnly(body.purchaseDate, 'Data da compra') : null;
     const isInstallmentLevelValues = body.isInstallmentLevelValues === true;
+    const installmentIdInput = typeof body.installmentId === 'string' && body.installmentId ? body.installmentId : null;
 
     const { card } = await assertOwnership(user.userId, {
       cardId,
@@ -74,12 +75,28 @@ export async function PUT(
     const isRecurring = transaction.recurrenceType !== 'none';
     const isInstallments = transaction.recurrenceType === 'installments';
     const isFixed = transaction.recurrenceType === 'fixed' || transaction.recurrenceType === 'fixed_ended';
+
+    if (isInstallments && cardId !== transaction.cardId) {
+      throw new ValidationError('Não é possível alterar o cartão de uma transação parcelada');
+    }
     const period = transaction.recurrencePeriod || 'monthly';
     const dbStart = transaction.installmentStart || 1;
     const scope = isRecurring ? parseEnum(body.editScope, 'Escopo da edição', EDIT_SCOPES) : 'all';
 
     // Posição (em períodos) de uma parcela em relação à data base da transação.
     const stepsOf = (installmentNumber: number) => (isFixed ? installmentNumber - 1 : installmentNumber - dbStart);
+
+    // Valor e divisões referentes a parcelas anteriores a `installmentStart` (quando a compra começou já em andamento).
+    const existingInstallmentsSum = sumMoney(transaction.installments.map((i) => i.amount));
+    const preStartAmount = dbStart > 1 ? roundMoney(transaction.amountTotal - existingInstallmentsSum) : 0;
+    const preStartSplitOf = (debtorId: string) => {
+      if (dbStart <= 1) return 0;
+      const oldTxSplit = transaction.splits.find((s) => s.debtorId === debtorId)?.amount ?? 0;
+      const oldInstSplitSum = sumMoney(
+        transaction.installments.map((i) => i.splits.find((s) => s.debtorId === debtorId)?.amount ?? 0)
+      );
+      return roundMoney(oldTxSplit - oldInstSplitSum);
+    };
 
     // ------------------------------------------------------------------ TODAS
     if (scope === 'all') {
@@ -220,20 +237,29 @@ export async function PUT(
       return NextResponse.json({ success: true });
     }
 
-    const selectedMonth = parseIntInRange(body.selectedMonth, 'Mês selecionado', 1, 12);
-    const selectedYear = parseIntInRange(body.selectedYear, 'Ano selecionado', 2000, 2100);
+    const selectedMonth = body.selectedMonth !== undefined
+      ? parseIntInRange(body.selectedMonth, 'Mês selecionado', 1, 12)
+      : undefined;
+    const selectedYear = body.selectedYear !== undefined
+      ? parseIntInRange(body.selectedYear, 'Ano selecionado', 2000, 2100)
+      : undefined;
+
+    if (!installmentIdInput && (selectedMonth === undefined || selectedYear === undefined)) {
+      throw new ValidationError('Parcela ou mês de referência não informado');
+    }
 
     // ------------------------------------------------------------- SÓ ESTA
+    // Nunca cria outra transação: atualiza a parcela no lugar mantendo o mesmo ID de transação.
     if (scope === 'only_this') {
-      const target = transaction.installments.find(
-        (inst) => inst.dueMonth === selectedMonth && inst.dueYear === selectedYear
-      );
+      const target = installmentIdInput
+        ? transaction.installments.find((inst) => inst.id === installmentIdInput)
+        : transaction.installments.find((inst) => inst.dueMonth === selectedMonth && inst.dueYear === selectedYear);
       if (!target) {
         return NextResponse.json({ success: false, error: 'Parcela não encontrada para o mês selecionado' }, { status: 404 });
       }
 
-      const instPurchaseDate = purchaseDateInput
-        ?? addPeriod(transaction.purchaseDate, period, stepsOf(target.installmentNumber));
+      const defaultInstDate = addPeriod(transaction.purchaseDate, period, stepsOf(target.installmentNumber));
+      const instPurchaseDate = purchaseDateInput ?? defaultInstDate;
 
       let newAmount = amountInput;
       let newSplits = splitsInput;
@@ -242,33 +268,116 @@ export async function PUT(
         newSplits = scaleSplits(splitsInput, 1 / transaction.installmentsCount);
       }
 
+      const otherInstallments = transaction.installments.filter((i) => i.id !== target.id);
+      const allSameCard = otherInstallments.every((i) => i.cardId === cardId);
+      const candidateBase = addPeriod(instPurchaseDate, period, -stepsOf(target.installmentNumber));
+      const sameMonthAsBase =
+        candidateBase.getUTCFullYear() === transaction.purchaseDate.getUTCFullYear() &&
+        candidateBase.getUTCMonth() === transaction.purchaseDate.getUTCMonth();
+      const updatedTxPurchaseDate =
+        otherInstallments.length === 0
+          ? candidateBase
+          : utcDateOnly(instPurchaseDate) !== utcDateOnly(defaultInstDate) && sameMonthAsBase
+            ? candidateBase
+            : transaction.purchaseDate;
+
       await prisma.$transaction(async (db) => {
-        const newTransaction = await db.transaction.create({
+        const affectedInvoiceIds = new Set<string>();
+        if (target.invoiceId) affectedInvoiceIds.add(target.invoiceId);
+
+        const { referenceMonth, referenceYear, closingDate, dueDate } = calculateInvoiceDate(
+          instPurchaseDate,
+          card.closingDay,
+          card.dueDay
+        );
+        const invoice = await getOrCreateInvoice(
+          user.userId,
+          cardId,
+          referenceMonth,
+          referenceYear,
+          closingDate,
+          dueDate,
+          db
+        );
+        affectedInvoiceIds.add(invoice.id);
+        const newStatus = invoice.status === 'paid' ? 'paid' : 'pending';
+        const preserved = splitStatusFrom(target.splits);
+
+        await db.transactionInstallment.update({
+          where: { id: target.id },
           data: {
-            userId: user.userId,
+            amount: newAmount,
             cardId,
-            categoryId,
-            description,
-            purchaseDate: instPurchaseDate,
-            amountTotal: newAmount,
-            installmentsCount: 1,
-            notes,
-            recurrenceType: 'none',
-            splits: newSplits.length > 0 ? { create: newSplits } : undefined,
+            invoiceId: invoice.id,
+            dueMonth: referenceMonth,
+            dueYear: referenceYear,
+            status: target.invoiceId === invoice.id ? target.status : newStatus,
           },
         });
 
-        await createInstallmentsForTransaction(newTransaction.id, db, {
-          preservedSplitStatus: [splitStatusFrom(target.splits)],
+        await db.installmentSplit.deleteMany({ where: { installmentId: target.id } });
+        if (newSplits.length > 0) {
+          await db.installmentSplit.createMany({
+            data: newSplits.map((s) => {
+              const st = preserved.get(s.debtorId);
+              return {
+                installmentId: target.id,
+                debtorId: s.debtorId,
+                amount: s.amount,
+                paid: st?.paid ?? false,
+                paidAt: st?.paidAt ?? null,
+              };
+            }),
+          });
+        }
+
+        // Atualiza metadados na mesma transação (mesmo ID). Em parcelados, recalcula o total somando as parcelas.
+        const updatedAmountTotal = isInstallments
+          ? sumMoney([preStartAmount, newAmount, ...otherInstallments.map((i) => i.amount)])
+          : otherInstallments.length === 0
+            ? newAmount
+            : transaction.amountTotal;
+
+        await db.transaction.update({
+          where: { id },
+          data: {
+            description,
+            categoryId,
+            notes,
+            cardId: allSameCard ? cardId : transaction.cardId,
+            purchaseDate: updatedTxPurchaseDate,
+            amountTotal: updatedAmountTotal,
+          },
         });
 
-        await db.transactionInstallment.delete({ where: { id: target.id } });
-        if (target.invoiceId) await recalculateInvoices([target.invoiceId], db);
-
-        const remaining = await db.transactionInstallment.count({ where: { transactionId: id } });
-        if (remaining === 0) {
-          await db.transaction.delete({ where: { id } });
+        if (isInstallments) {
+          const debtorIds = new Set([
+            ...transaction.splits.map((s) => s.debtorId),
+            ...newSplits.map((s) => s.debtorId),
+            ...otherInstallments.flatMap((i) => i.splits.map((s) => s.debtorId)),
+          ]);
+          const splitRows = [...debtorIds]
+            .map((debtorId) => {
+              const instSum = sumMoney([
+                newSplits.find((s) => s.debtorId === debtorId)?.amount ?? 0,
+                ...otherInstallments.map((i) => i.splits.find((s) => s.debtorId === debtorId)?.amount ?? 0),
+              ]);
+              const amount = instSum === 0 ? 0 : sumMoney([preStartSplitOf(debtorId), instSum]);
+              return { transactionId: id, debtorId, amount };
+            })
+            .filter((r) => r.amount !== 0);
+          await db.transactionSplit.deleteMany({ where: { transactionId: id } });
+          if (splitRows.length > 0) await db.transactionSplit.createMany({ data: splitRows });
+        } else if (otherInstallments.length === 0) {
+          await db.transactionSplit.deleteMany({ where: { transactionId: id } });
+          if (newSplits.length > 0) {
+            await db.transactionSplit.createMany({
+              data: newSplits.map((s) => ({ transactionId: id, debtorId: s.debtorId, amount: s.amount })),
+            });
+          }
         }
+
+        await recalculateInvoices(affectedInvoiceIds, db);
       }, TX_OPTIONS);
 
       await ensureRecurringTransactions(user.userId, { force: true });
@@ -276,106 +385,243 @@ export async function PUT(
     }
 
     // ------------------------------------------------------- DESTA EM DIANTE
-    const future = transaction.installments
-      .filter((inst) => inst.dueYear > selectedYear || (inst.dueYear === selectedYear && inst.dueMonth >= selectedMonth))
-      .sort((a, b) => a.installmentNumber - b.installmentNumber);
+    // Nunca divide a transação em duas: atualiza as parcelas >= âncora no lugar e mantém o mesmo ID.
+    const anchor = installmentIdInput
+      ? transaction.installments.find((inst) => inst.id === installmentIdInput)
+      : undefined;
+    if (installmentIdInput && !anchor) {
+      return NextResponse.json({ success: false, error: 'Parcela não encontrada' }, { status: 404 });
+    }
+
+    const sortedAll = [...transaction.installments].sort((a, b) => a.installmentNumber - b.installmentNumber);
+    const future = sortedAll.filter((inst) =>
+      anchor
+        ? inst.installmentNumber >= anchor.installmentNumber
+        : inst.dueYear > selectedYear! || (inst.dueYear === selectedYear! && inst.dueMonth >= selectedMonth!)
+    );
 
     if (future.length === 0) {
       return NextResponse.json({ success: false, error: 'Nenhuma parcela futura encontrada' }, { status: 404 });
     }
 
     const first = future[0];
-    const instPurchaseDate = purchaseDateInput ?? addPeriod(transaction.purchaseDate, period, stepsOf(first.installmentNumber));
+    const past = sortedAll.filter((inst) => inst.installmentNumber < first.installmentNumber);
 
-    let newTxData: {
-      amountTotal: number;
-      installmentsCount: number;
-      installmentStart: number;
-      splits: SplitInput[];
-      onlyNumbers?: Set<number>;
-    };
-
-    if (isInstallments) {
-      // Mantém a semântica do app: amountTotal = valor da compra inteira e
-      // installmentsCount = total de parcelas; a nova transação começa na parcela `first`.
-      // (Antes, a contagem ficava menor que a parcela inicial e parcelas sumiam.)
-      const totalCount = transaction.installmentsCount;
-      const perInstallment = isInstallmentLevelValues ? amountInput : roundMoney(amountInput / totalCount);
-      const perSplits = isInstallmentLevelValues ? splitsInput : scaleSplits(splitsInput, 1 / totalCount);
-      newTxData = {
-        amountTotal: roundMoney(perInstallment * totalCount),
-        installmentsCount: totalCount,
-        installmentStart: first.installmentNumber,
-        splits: scaleSplits(perSplits, totalCount),
-        // Só recria as parcelas que realmente estavam nesta transação.
-        onlyNumbers: new Set(future.map((f) => f.installmentNumber)),
-      };
-    } else {
-      // Assinatura ativa: janela padrão de 6 meses (ensureRecurring estende depois).
-      // Assinatura já encerrada: recria só as parcelas que restavam, sem reativar.
-      newTxData = {
-        amountTotal: amountInput,
-        installmentsCount: transaction.recurrenceType === 'fixed_ended' ? future.length : 6,
-        installmentStart: 1,
-        splits: splitsInput,
-      };
+    const newCount = isInstallments && body.installmentsCount !== undefined
+      ? parseIntInRange(body.installmentsCount, 'Quantidade de parcelas', first.installmentNumber, MAX_INSTALLMENTS)
+      : transaction.installmentsCount;
+    if (isInstallments && dbStart > newCount) {
+      throw new ValidationError('A quantidade de parcelas não pode ser menor que a parcela inicial');
     }
 
+    const perInstallment = isInstallments
+      ? (isInstallmentLevelValues ? amountInput : roundMoney(amountInput / newCount))
+      : amountInput;
+    const perSplits = isInstallments
+      ? (isInstallmentLevelValues ? splitsInput : scaleSplits(splitsInput, 1 / newCount))
+      : splitsInput;
+
+    const defaultAnchorDate = addPeriod(transaction.purchaseDate, period, stepsOf(first.installmentNumber));
+    const anchorBaseDate = purchaseDateInput ?? defaultAnchorDate;
+    const sameDate = !purchaseDateInput || utcDateOnly(purchaseDateInput) === utcDateOnly(defaultAnchorDate);
+    const candidateBase = addPeriod(anchorBaseDate, period, -stepsOf(first.installmentNumber));
+    const sameMonthAsBase =
+      candidateBase.getUTCFullYear() === transaction.purchaseDate.getUTCFullYear() &&
+      candidateBase.getUTCMonth() === transaction.purchaseDate.getUTCMonth();
+    const updatedTxPurchaseDate = sameDate
+      ? transaction.purchaseDate
+      : past.length === 0 || sameMonthAsBase
+        ? candidateBase
+        : transaction.purchaseDate;
+
     await prisma.$transaction(async (db) => {
-      const newTransaction = await db.transaction.create({
-        data: {
-          userId: user.userId,
-          cardId,
-          categoryId,
-          description,
-          purchaseDate: instPurchaseDate,
-          amountTotal: newTxData.amountTotal,
-          installmentsCount: newTxData.installmentsCount,
-          notes,
-          recurrenceType: transaction.recurrenceType,
-          recurrencePeriod: period,
-          installmentStart: newTxData.installmentStart,
-          splits: newTxData.splits.length > 0 ? { create: newTxData.splits } : undefined,
-        },
-      });
+      const affectedInvoiceIds = new Set<string>();
+      let futureUpdatedCount = 0;
 
-      // Para recorrências fixas, as novas parcelas são numeradas de 1 em diante e
-      // correspondem, na ordem, às parcelas futuras removidas.
-      await createInstallmentsForTransaction(newTransaction.id, db, {
-        onlyNumbers: newTxData.onlyNumbers,
-        preservedSplitStatus: future.map((f) => splitStatusFrom(f.splits)),
-      });
+      if (isInstallments) {
+        const existingByNumber = new Map(sortedAll.map((inst) => [inst.installmentNumber, inst]));
 
-      await db.transactionInstallment.deleteMany({ where: { id: { in: future.map((f) => f.id) } } });
+        for (let i = first.installmentNumber; i <= newCount; i++) {
+          futureUpdatedCount++;
+          const instDate = addPeriod(anchorBaseDate, period, i - first.installmentNumber);
+          const { referenceMonth, referenceYear, closingDate, dueDate } = calculateInvoiceDate(
+            instDate,
+            card.closingDay,
+            card.dueDay
+          );
+          const invoice = await getOrCreateInvoice(
+            user.userId,
+            cardId,
+            referenceMonth,
+            referenceYear,
+            closingDate,
+            dueDate,
+            db
+          );
+          affectedInvoiceIds.add(invoice.id);
+          const newStatus = invoice.status === 'paid' ? 'paid' : 'pending';
 
-      if (isFixed) {
-        await db.transaction.update({ where: { id }, data: { recurrenceType: 'fixed_ended' } });
-      } else if (isInstallments) {
-        const remaining = await db.transactionInstallment.count({ where: { transactionId: id } });
-        if (remaining === 0) {
-          await db.transaction.delete({ where: { id } });
-        } else {
-          // A transação antiga passa a ir da parcela inicial até a anterior à editada,
-          // com valor total proporcional (para que edições futuras não inflem as parcelas).
-          const keptCount = first.installmentNumber - 1;
-          const ratio = keptCount / transaction.installmentsCount;
-          await db.transaction.update({
-            where: { id },
+          const existing = existingByNumber.get(i);
+          let instId: string;
+          let preserved = new Map<string, { paid: boolean; paidAt: Date | null }>();
+
+          if (existing) {
+            instId = existing.id;
+            preserved = splitStatusFrom(existing.splits);
+            if (existing.invoiceId) affectedInvoiceIds.add(existing.invoiceId);
+            await db.transactionInstallment.update({
+              where: { id: instId },
+              data: {
+                amount: perInstallment,
+                cardId,
+                invoiceId: invoice.id,
+                dueMonth: referenceMonth,
+                dueYear: referenceYear,
+                status: existing.invoiceId === invoice.id ? existing.status : newStatus,
+              },
+            });
+          } else {
+            const created = await db.transactionInstallment.create({
+              data: {
+                userId: user.userId,
+                cardId,
+                transactionId: id,
+                invoiceId: invoice.id,
+                installmentNumber: i,
+                amount: perInstallment,
+                dueMonth: referenceMonth,
+                dueYear: referenceYear,
+                status: newStatus,
+              },
+            });
+            instId = created.id;
+          }
+
+          await db.installmentSplit.deleteMany({ where: { installmentId: instId } });
+          if (perSplits.length > 0) {
+            await db.installmentSplit.createMany({
+              data: perSplits.map((s) => {
+                const st = preserved.get(s.debtorId);
+                return {
+                  installmentId: instId,
+                  debtorId: s.debtorId,
+                  amount: s.amount,
+                  paid: st?.paid ?? false,
+                  paidAt: st?.paidAt ?? null,
+                };
+              }),
+            });
+          }
+        }
+
+        // Remove parcelas excedentes caso o total de parcelas tenha sido reduzido.
+        const toDelete = future.filter((inst) => inst.installmentNumber > newCount);
+        for (const inst of toDelete) {
+          if (inst.invoiceId) affectedInvoiceIds.add(inst.invoiceId);
+        }
+        if (toDelete.length > 0) {
+          await db.transactionInstallment.deleteMany({ where: { id: { in: toDelete.map((i) => i.id) } } });
+        }
+      } else {
+        // Recorrência fixa: atualiza todas as parcelas de `first` em diante no lugar.
+        for (let idx = 0; idx < future.length; idx++) {
+          const existing = future[idx];
+          futureUpdatedCount++;
+          const instDate = addPeriod(anchorBaseDate, period, idx);
+          const { referenceMonth, referenceYear, closingDate, dueDate } = calculateInvoiceDate(
+            instDate,
+            card.closingDay,
+            card.dueDay
+          );
+          const invoice = await getOrCreateInvoice(
+            user.userId,
+            cardId,
+            referenceMonth,
+            referenceYear,
+            closingDate,
+            dueDate,
+            db
+          );
+          affectedInvoiceIds.add(invoice.id);
+          if (existing.invoiceId) affectedInvoiceIds.add(existing.invoiceId);
+          const newStatus = invoice.status === 'paid' ? 'paid' : 'pending';
+          const preserved = splitStatusFrom(existing.splits);
+
+          await db.transactionInstallment.update({
+            where: { id: existing.id },
             data: {
-              installmentsCount: keptCount,
-              amountTotal: roundMoney(transaction.amountTotal * ratio),
+              amount: perInstallment,
+              cardId,
+              invoiceId: invoice.id,
+              dueMonth: referenceMonth,
+              dueYear: referenceYear,
+              status: existing.invoiceId === invoice.id ? existing.status : newStatus,
             },
           });
-          for (const split of transaction.splits) {
-            await db.transactionSplit.update({
-              where: { id: split.id },
-              data: { amount: roundMoney(split.amount * ratio) },
+
+          await db.installmentSplit.deleteMany({ where: { installmentId: existing.id } });
+          if (perSplits.length > 0) {
+            await db.installmentSplit.createMany({
+              data: perSplits.map((s) => {
+                const st = preserved.get(s.debtorId);
+                return {
+                  installmentId: existing.id,
+                  debtorId: s.debtorId,
+                  amount: s.amount,
+                  paid: st?.paid ?? false,
+                  paidAt: st?.paidAt ?? null,
+                };
+              }),
             });
           }
         }
       }
 
-      await recalculateInvoices(future.map((f) => f.invoiceId).filter((v): v is string => !!v), db);
+      const updatedAmountTotal = isInstallments
+        ? sumMoney([
+            preStartAmount,
+            ...past.map((i) => i.amount),
+            ...Array.from({ length: futureUpdatedCount }, () => perInstallment),
+          ])
+        : perInstallment;
+
+      await db.transaction.update({
+        where: { id },
+        data: {
+          description,
+          categoryId,
+          cardId,
+          notes,
+          purchaseDate: updatedTxPurchaseDate,
+          installmentsCount: isInstallments ? newCount : transaction.installmentsCount,
+          amountTotal: updatedAmountTotal,
+        },
+      });
+
+      await db.transactionSplit.deleteMany({ where: { transactionId: id } });
+      if (isInstallments) {
+        const debtorIds = new Set([
+          ...transaction.splits.map((s) => s.debtorId),
+          ...past.flatMap((i) => i.splits.map((s) => s.debtorId)),
+          ...perSplits.map((s) => s.debtorId),
+        ]);
+        const splitRows = [...debtorIds]
+          .map((debtorId) => {
+            const pastSum = sumMoney(past.map((i) => i.splits.find((s) => s.debtorId === debtorId)?.amount ?? 0));
+            const futurePer = perSplits.find((s) => s.debtorId === debtorId)?.amount ?? 0;
+            const instSum = sumMoney([pastSum, ...Array.from({ length: futureUpdatedCount }, () => futurePer)]);
+            const amount = instSum === 0 ? 0 : sumMoney([preStartSplitOf(debtorId), instSum]);
+            return { transactionId: id, debtorId, amount };
+          })
+          .filter((r) => r.amount !== 0);
+        if (splitRows.length > 0) await db.transactionSplit.createMany({ data: splitRows });
+      } else if (perSplits.length > 0) {
+        await db.transactionSplit.createMany({
+          data: perSplits.map((s) => ({ transactionId: id, debtorId: s.debtorId, amount: s.amount })),
+        });
+      }
+
+      await recalculateInvoices(affectedInvoiceIds, db);
     }, TX_OPTIONS);
 
     await ensureRecurringTransactions(user.userId, { force: true });
@@ -413,8 +659,12 @@ export async function DELETE(
       const targetMonth = parseIntInRange(searchParams.get('month'), 'Mês', 1, 12);
       const targetYear = parseIntInRange(searchParams.get('year'), 'Ano', 2000, 2100);
 
-      const futureInstallments = transaction.installments.filter(
-        (inst) => inst.dueYear > targetYear || (inst.dueYear === targetYear && inst.dueMonth >= targetMonth)
+      const anchorId = searchParams.get('installmentId');
+      const anchor = anchorId ? transaction.installments.find((inst) => inst.id === anchorId) : undefined;
+      const futureInstallments = transaction.installments.filter((inst) =>
+        anchor
+          ? inst.installmentNumber >= anchor.installmentNumber
+          : inst.dueYear > targetYear || (inst.dueYear === targetYear && inst.dueMonth >= targetMonth)
       );
 
       await prisma.$transaction(async (db) => {

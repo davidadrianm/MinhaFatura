@@ -11,6 +11,7 @@ import {
   type Db,
 } from '../invoice-utils';
 import { sumMoney } from '../money';
+import { todayInAppTz } from '../date-utils';
 
 const d = (s: string) => new Date(`${s}T12:00:00.000Z`);
 const ymd = (date: Date) => date.toISOString().slice(0, 10);
@@ -63,6 +64,16 @@ describe('getInvoiceStatus', () => {
     expect(
       getInvoiceStatus({ status: 'open', closingDate: '2020-01-01T23:59:59Z', dueDate: '2020-01-10T23:59:59Z' })
     ).toBe('overdue');
+  });
+
+  it('fatura que vence hoje retorna due_today (e paid se já estiver paga)', () => {
+    const todayIso = todayInAppTz().iso;
+    expect(
+      getInvoiceStatus({ status: 'closed', closingDate: '2020-01-01T23:59:59Z', dueDate: `${todayIso}T23:59:59Z` })
+    ).toBe('due_today');
+    expect(
+      getInvoiceStatus({ status: 'paid', closingDate: '2020-01-01T23:59:59Z', dueDate: `${todayIso}T23:59:59Z` })
+    ).toBe('paid');
   });
 });
 

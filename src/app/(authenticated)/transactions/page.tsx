@@ -2,8 +2,10 @@ import { getSessionUser } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
 import TransactionsClient from '@/components/TransactionsClient';
 import { redirect } from 'next/navigation';
+import { cookies } from 'next/headers';
 import { Suspense } from 'react';
 import TransactionsSkeleton from '@/components/skeletons/TransactionsSkeleton';
+import { SHOW_TX_BY_INVOICE_KEY } from '@/lib/installment-date';
 
 export const revalidate = 0; // Evita cache em desenvolvimento
 
@@ -95,6 +97,14 @@ async function TransactionsDataWrapper({ userId }: { userId: string }) {
                 dueDate: true
               }
             },
+            card: {
+              select: {
+                id: true,
+                name: true,
+                bankName: true,
+                color: true
+              }
+            },
             splits: {
               select: {
                 id: true,
@@ -117,6 +127,9 @@ async function TransactionsDataWrapper({ userId }: { userId: string }) {
     })
   ]);
 
+  const cookieStore = await cookies();
+  const initialShowByInvoice = cookieStore.get(SHOW_TX_BY_INVOICE_KEY)?.value === 'true';
+
   // Faz o mapeamento de datas para strings ISO simples para passar aos componentes cliente de forma limpa
   const mappedTransactions = transactions.map((tx) => ({
     ...tx,
@@ -130,6 +143,7 @@ async function TransactionsDataWrapper({ userId }: { userId: string }) {
         cards={cards}
         categories={categories}
         debtors={debtors}
+        initialShowByInvoice={initialShowByInvoice}
       />
     </Suspense>
   );

@@ -1,12 +1,21 @@
 import { getSessionUser } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
 import Link from 'next/link';
+import { cookies } from 'next/headers';
 import { formatCalendarDate } from '@/lib/date-utils';
 import { calculateUsedLimit, getInvoiceStatus } from '@/lib/invoice-utils';
 import { addMonthsToRef, todayInAppTz } from '@/lib/date-utils';
+import { getInstallmentTargetMonthYear, SHOW_TX_BY_INVOICE_KEY } from '@/lib/installment-date';
+import {
+  DASHBOARD_HIDDEN_KEY,
+  DASHBOARD_ORDER_KEY,
+  parseDashboardHidden,
+  parseDashboardOrder,
+} from '@/lib/dashboard-blocks';
 import { roundMoney, sumMoney } from '@/lib/money';
 import { Suspense } from 'react';
 import DashboardSkeleton from '@/components/skeletons/DashboardSkeleton';
+import DashboardBlocksGrid from '@/components/DashboardBlocksGrid';
 
 export const revalidate = 0; // Evita cache em desenvolvimento
 
@@ -71,12 +80,29 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
   // "Hoje" no fuso do app (o servidor da Vercel roda em UTC).
   const now = new Date();
   const { month: currentMonth, year: currentYear } = todayInAppTz(now);
+  const cookieStore = await cookies();
+  const showTxByInvoice = cookieStore.get(SHOW_TX_BY_INVOICE_KEY)?.value === 'true';
+  const rawLimitAlert = parseInt(cookieStore.get('pref_limit_alert_percent')?.value || '100', 10);
+  const limitAlertPercent = !isNaN(rawLimitAlert) && rawLimitAlert >= 1 && rawLimitAlert <= 100 ? rawLimitAlert : 100;
+  const initialBlockOrder = parseDashboardOrder(
+    cookieStore.get(DASHBOARD_ORDER_KEY)?.value ? decodeURIComponent(cookieStore.get(DASHBOARD_ORDER_KEY)!.value) : null
+  );
+  const initialHiddenBlocks = parseDashboardHidden(
+    cookieStore.get(DASHBOARD_HIDDEN_KEY)?.value ? decodeURIComponent(cookieStore.get(DASHBOARD_HIDDEN_KEY)!.value) : null
+  );
 
-  // Fatura "do mês": a que fecha neste mês, cuja referência é o mês anterior.
+  // Fatura "do mês": no modo "conforme fatura", usa o mês de vencimento (igual à tela de Faturas);
+  // fora dele, usa o ciclo cujo mês de referência é o mês anterior.
   const { month: targetRefMonth, year: targetRefYear } = addMonthsToRef(currentMonth, currentYear, -1);
+  const nextRef = addMonthsToRef(targetRefMonth, targetRefYear, 1);
+  const currentMonthStart = new Date(Date.UTC(currentYear, currentMonth - 1, 1, 0, 0, 0, 0));
+  const nextMonthStart = new Date(Date.UTC(currentYear, currentMonth, 1, 0, 0, 0, 0));
+  const afterNextMonthStart = new Date(Date.UTC(currentYear, currentMonth + 1, 1, 0, 0, 0, 0));
 
-  // Últimos 6 meses de referência (o atual e os 5 anteriores), para o gráfico.
-  const last6Refs = Array.from({ length: 6 }, (_, idx) => addMonthsToRef(currentMonth, currentYear, idx - 5));
+  // Últimos 6 meses civis (o atual e os 5 anteriores), para o gráfico.
+  const last6Months = Array.from({ length: 6 }, (_, idx) => addMonthsToRef(currentMonth, currentYear, idx - 5));
+  // Janela ampliada em dueMonth/dueYear para garantir todas as parcelas dos últimos 6 meses em ambos os modos.
+  const windowRefs = Array.from({ length: 10 }, (_, idx) => addMonthsToRef(currentMonth, currentYear, idx - 7));
 
   // Executa todas as consultas em paralelo para reduzir a latência de rede com o banco remoto
   const [
@@ -85,9 +111,8 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
     pendingDebtorsSum,
     currentMonthInvoices,
     recentTransactions,
-    installmentsThisMonth,
     alertInvoices,
-    transactionsLast6Months
+    windowInstallments
   ] = await Promise.all([
     prisma.creditCard.findMany({
       where: { userId: user.userId, isActive: true },
@@ -105,11 +130,16 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
       }
     }),
     prisma.invoice.findMany({
-      where: {
-        userId: user.userId,
-        referenceMonth: targetRefMonth,
-        referenceYear: targetRefYear
-      },
+      where: showTxByInvoice
+        ? {
+            userId: user.userId,
+            dueDate: { gte: currentMonthStart, lt: nextMonthStart }
+          }
+        : {
+            userId: user.userId,
+            referenceMonth: targetRefMonth,
+            referenceYear: targetRefYear
+          },
       include: {
         card: true,
         installments: {
@@ -135,34 +165,21 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
       },
       take: 5
     }),
-    prisma.transactionInstallment.findMany({
-      where: {
-        userId: user.userId,
-        // Mesmo ciclo usado em "gasto do mês" (antes era o ciclo seguinte, e o donut passava de 100%)
-        dueMonth: targetRefMonth,
-        dueYear: targetRefYear
-      },
-      include: {
-        transaction: {
-          include: {
-            category: true
-          }
-        }
-      }
-    }),
     prisma.invoice.findMany({
-      where: {
-        userId: user.userId,
-        status: { not: 'paid' },
-        paidAt: null,
-        OR: [
-          // A partir da fatura do mês (antes ficava de fora justamente a que vence agora)
-          { referenceYear: { gt: targetRefYear } },
-          { referenceYear: targetRefYear, referenceMonth: { gte: targetRefMonth } },
-          // ...e qualquer fatura atrasada
-          { dueDate: { lt: now } },
-        ]
-      },
+      where: showTxByInvoice
+        ? {
+            userId: user.userId,
+            status: { not: 'paid' },
+            paidAt: null,
+            dueDate: { gte: nextMonthStart, lt: afterNextMonthStart },
+          }
+        : {
+            userId: user.userId,
+            status: { not: 'paid' },
+            paidAt: null,
+            referenceMonth: nextRef.month,
+            referenceYear: nextRef.year,
+          },
       include: {
         card: true,
         installments: {
@@ -173,21 +190,41 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
       },
       orderBy: {
         dueDate: 'asc'
-      },
-      take: 6
+      }
     }),
     prisma.transactionInstallment.findMany({
       where: {
         userId: user.userId,
-        OR: last6Refs.map((ref) => ({ dueMonth: ref.month, dueYear: ref.year })),
+        OR: windowRefs.map((ref) => ({ dueMonth: ref.month, dueYear: ref.year })),
       },
       select: {
         amount: true,
+        installmentNumber: true,
         dueMonth: true,
-        dueYear: true
-      }
+        dueYear: true,
+        invoice: {
+          select: {
+            dueDate: true,
+          },
+        },
+        transaction: {
+          select: {
+            purchaseDate: true,
+            recurrenceType: true,
+            recurrencePeriod: true,
+            installmentStart: true,
+            category: true,
+          },
+        },
+      },
     })
   ]);
+
+  const installmentsThisMonth = windowInstallments.filter((inst) => {
+    const target = getInstallmentTargetMonthYear(inst.transaction, inst, showTxByInvoice);
+    return target.month === currentMonth && target.year === currentYear;
+  });
+  const donutTotalSpent = sumMoney(installmentsThisMonth.map((inst) => inst.amount));
 
   const activeCurrentMonthInvoices = currentMonthInvoices.map(inv => ({
     ...inv,
@@ -201,6 +238,9 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
 
   const totalLimits = sumMoney(cards.filter(c => !c.parentCardId).map((card) => card.limit));
   const availableLimit = roundMoney(totalLimits - totalLimitUsed);
+  const usedPercent = totalLimits > 0 ? (totalLimitUsed / totalLimits) * 100 : 0;
+  const isLimitAlertExceeded = totalLimits > 0 && limitAlertPercent < 100 && usedPercent > limitAlertPercent;
+  const limitAlertAmount = roundMoney((totalLimits * limitAlertPercent) / 100);
   const totalPendingDebtors = roundMoney(pendingDebtorsSum._sum.amount || 0.0);
   const currentMonthSpent = sumMoney(activeCurrentMonthInvoices.map((inv) => inv.totalAmount));
 
@@ -290,13 +330,15 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
     };
   };
 
-  // Gasto por mês de referência: cada parcela conta no ciclo em que cai
-  // (uma compra 10x aparece distribuída, e não inteira no mês da compra).
-  const last6MonthsData: { label: string; amount: number }[] = last6Refs.map((ref) => ({
+  // Evolução mensal alinhada ao parâmetro "Mostrar transações conforme fatura"
+  const last6MonthsData: { label: string; amount: number }[] = last6Months.map((ref) => ({
     label: monthNames[ref.month - 1],
     amount: sumMoney(
-      transactionsLast6Months
-        .filter((inst) => inst.dueMonth === ref.month && inst.dueYear === ref.year)
+      windowInstallments
+        .filter((inst) => {
+          const target = getInstallmentTargetMonthYear(inst.transaction, inst, showTxByInvoice);
+          return target.month === ref.month && target.year === ref.year;
+        })
         .map((inst) => inst.amount)
     ),
   }));
@@ -306,7 +348,7 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
   // 9. Cálculo dinâmico para conic-gradient do donut chart
   const topCategories = categoryList.slice(0, 4);
   const slicePercents = topCategories.map((cat) =>
-    currentMonthSpent > 0 ? (cat.amount / currentMonthSpent) * 100 : 0
+    donutTotalSpent > 0 ? (cat.amount / donutTotalSpent) * 100 : 0
   );
   const gradientAccumulator = slicePercents.reduce((sum, p) => sum + p, 0);
   const donutSlices = topCategories.map((cat, idx) => {
@@ -334,10 +376,8 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
     ? `conic-gradient(${donutSlices.map(s => `${s.color} ${s.start}% ${s.end}%`).join(', ')})`
     : 'conic-gradient(#7c3aed 0% 100%)';
 
-  return (
-    <div className="space-y-lg stagger">
-      {/* Cards de Resumo */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-lg">
+  const summaryCardsBlock = (
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-lg">
         
         {/* Card 1: Limite Disponível (destaque) */}
         <div className="hero-card rounded-[22px] p-md flex flex-col justify-between min-h-[148px] hover:-translate-y-1 transition-transform duration-300">
@@ -355,38 +395,60 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
               <span className="text-headline-sm font-semibold text-white/70 mr-1">R$</span>
               {availableLimit.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </span>
-            <div className="w-full bg-white/20 h-2 rounded-full mt-sm">
+            <div className="w-full bg-white/20 h-2 rounded-full mt-sm overflow-hidden">
               <div 
                 className="progress-glow bg-white h-2 rounded-full transition-all duration-700" 
-                style={{ width: `${totalLimits > 0 ? (availableLimit / totalLimits) * 100 : 0}%` }}
+                style={{ width: `${totalLimits > 0 ? Math.min(100, Math.max(0, (availableLimit / totalLimits) * 100)) : 0}%` }}
               />
             </div>
           </div>
         </div>
 
         {/* Card 2: Limite Utilizado */}
-        <div className="bg-surface-container-lowest rounded-[22px] p-md shadow-card border border-outline-variant/30 flex flex-col justify-between min-h-[148px] hover:-translate-y-1 duration-300">
+        <div className={`bg-surface-container-lowest rounded-[22px] p-md shadow-card border flex flex-col justify-between min-h-[148px] hover:-translate-y-1 duration-300 ${
+          isLimitAlertExceeded ? 'border-rose-500/45' : 'border-outline-variant/30'
+        }`}>
           <div className="flex justify-between items-start">
             <div>
               <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-on-surface-variant">Total Utilizado</span>
               <p className="text-[11px] text-on-surface-variant mt-0.5">
                 Comprometimento de{' '}
-                <span className="font-bold text-on-surface">{totalLimits > 0 ? ((totalLimitUsed / totalLimits) * 100).toFixed(1) : 0}%</span>
+                <span className={`font-bold ${isLimitAlertExceeded ? 'text-rose-500' : 'text-on-surface'}`}>
+                  {totalLimits > 0 ? usedPercent.toFixed(1) : 0}%
+                </span>
               </p>
             </div>
-            <span className="icon-chip text-rose-500!" style={{ background: 'color-mix(in srgb, #f43f5e 14%, transparent)' }}>
-              <span className="material-symbols-outlined icon-fill">trending_up</span>
+            <span
+              className={`icon-chip text-rose-500! ${isLimitAlertExceeded ? 'ring-1 ring-rose-500/40' : ''}`}
+              style={{ background: isLimitAlertExceeded ? 'color-mix(in srgb, #f43f5e 22%, transparent)' : 'color-mix(in srgb, #f43f5e 14%, transparent)' }}
+              title={
+                isLimitAlertExceeded
+                  ? `Atenção: limite utilizado ultrapassou ${limitAlertPercent}% (R$ ${limitAlertAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })})`
+                  : undefined
+              }
+            >
+              <span className="material-symbols-outlined icon-fill">
+                {isLimitAlertExceeded ? 'warning' : 'trending_up'}
+              </span>
             </span>
           </div>
           <div>
-            <span className="text-display-currency font-extrabold tracking-tight text-on-surface leading-none block">
-              <span className="text-headline-sm font-semibold text-on-surface-variant mr-1">R$</span>
+            <span className={`text-display-currency font-extrabold tracking-tight leading-none block ${
+              isLimitAlertExceeded ? 'text-rose-500' : 'text-on-surface'
+            }`}>
+              <span className={`text-headline-sm font-semibold mr-1 ${
+                isLimitAlertExceeded ? 'text-rose-500/80' : 'text-on-surface-variant'
+              }`}>R$</span>
               {totalLimitUsed.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </span>
-            <div className="w-full bg-surface-container-high h-2 rounded-full mt-sm">
+            <div className="w-full bg-surface-container-high h-2 rounded-full mt-sm overflow-hidden">
               <div 
-                className="progress-glow h-2 rounded-full transition-all duration-700 bg-gradient-to-r from-amber-400 via-rose-500 to-fuchsia-600" 
-                style={{ width: `${totalLimits > 0 ? (totalLimitUsed / totalLimits) * 100 : 0}%` }}
+                className={`progress-glow h-2 rounded-full transition-all duration-700 ${
+                  isLimitAlertExceeded
+                    ? 'bg-gradient-to-r from-rose-500 to-red-600'
+                    : 'bg-gradient-to-r from-amber-400 via-rose-500 to-fuchsia-600'
+                }`}
+                style={{ width: `${totalLimits > 0 ? Math.min(100, Math.max(0, usedPercent)) : 0}%` }}
               />
             </div>
           </div>
@@ -415,13 +477,11 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
           </div>
         </div>
 
-      </div>
+    </div>
+  );
 
-      {/* Listas de Faturas */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-lg">
-        
-        {/* Bloco: Fatura Atual por Cartão */}
-        <div className="bg-surface-container-lowest rounded-[22px] p-md shadow-card border border-outline-variant/30 flex flex-col h-[288px]">
+  const currentInvoiceBlock = (
+    <div className="bg-surface-container-lowest rounded-[22px] p-md shadow-card border border-outline-variant/30 flex flex-col h-[288px]">
           <div className="flex justify-between items-center mb-sm">
             <h3 className="text-body-md font-bold text-on-surface flex items-center gap-sm">
               <span className="icon-chip w-8! h-8!"><span className="material-symbols-outlined icon-fill">credit_card</span></span>
@@ -484,16 +544,18 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
                       <span className="text-body-sm font-bold text-on-surface">
                         R$ {invoiceAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </span>
-                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full mt-1 ${
+                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full mt-1 whitespace-nowrap ${
                         status === 'overdue' 
                           ? 'bg-error-container text-on-error-container' 
+                          : status === 'due_today'
+                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30'
                           : status === 'closed' 
                           ? 'bg-secondary-fixed text-on-secondary-fixed-variant'
                           : status === 'paid'
                           ? 'bg-tertiary-fixed text-on-tertiary-container'
                           : 'bg-surface-container-highest text-on-surface-variant'
                       }`}>
-                        {status === 'overdue' ? 'Vencida' : status === 'closed' ? 'Fechada' : status === 'paid' ? 'Pago' : 'Aberta'}
+                        {status === 'overdue' ? 'Vencida' : status === 'due_today' ? 'Vence hoje' : status === 'closed' ? 'Fechada' : status === 'paid' ? 'Pago' : 'Aberta'}
                       </span>
                     </div>
                   </div>
@@ -526,10 +588,11 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
               R$ {currentMonthSpent.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </span>
           </div>
-        </div>
+    </div>
+  );
 
-        {/* Bloco: Próximas Faturas (antigo Faturas do Mês) */}
-        <div className="bg-surface-container-lowest rounded-[22px] p-md shadow-card border border-outline-variant/30 flex flex-col h-[288px]">
+  const nextInvoicesBlock = (
+    <div className="bg-surface-container-lowest rounded-[22px] p-md shadow-card border border-outline-variant/30 flex flex-col h-[288px]">
           <div className="flex justify-between items-center mb-sm">
             <h3 className="text-body-md font-bold text-on-surface flex items-center gap-sm">
               <span className="icon-chip w-8! h-8!"><span className="material-symbols-outlined icon-fill">calendar_month</span></span>
@@ -590,16 +653,18 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
                       <span className="text-body-sm font-bold text-on-surface">
                         R$ {inv.totalAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </span>
-                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full mt-1 ${
+                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full mt-1 whitespace-nowrap ${
                         status === 'overdue' 
                           ? 'bg-error-container text-on-error-container' 
+                          : status === 'due_today'
+                          ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30'
                           : status === 'closed' 
                           ? 'bg-secondary-fixed text-on-secondary-fixed-variant'
                           : status === 'paid'
                           ? 'bg-tertiary-fixed text-on-tertiary-container'
                           : 'bg-surface-container-highest text-on-surface-variant'
                       }`}>
-                        {status === 'overdue' ? 'Vencida' : status === 'closed' ? 'Fechada' : status === 'paid' ? 'Pago' : 'Aberta'}
+                        {status === 'overdue' ? 'Vencida' : status === 'due_today' ? 'Vence hoje' : status === 'closed' ? 'Fechada' : status === 'paid' ? 'Pago' : 'Aberta'}
                       </span>
                     </div>
                   </div>
@@ -632,60 +697,11 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
               R$ {totalUpcomingSpent.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </span>
           </div>
-        </div>
+    </div>
+  );
 
-      </div>
-
-      {/* Alertas de Vencimento */}
-      {activeAlertInvoices.length > 0 && (
-        <div className="bg-surface-container-lowest border border-outline-variant/30 rounded-[22px] p-md shadow-card space-y-sm">
-          <h3 className="text-body-lg font-body-lg font-bold text-on-surface flex items-center gap-xs">
-            <span className="material-symbols-outlined text-error">warning</span>
-            Atenção aos Vencimentos
-          </h3>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-md">
-            {activeAlertInvoices.map((inv) => (
-              <div key={inv.id} className="bg-surface-container-low border border-outline-variant/30 rounded-lg p-sm space-y-xs hover:border-secondary transition-all">
-                <div className="flex justify-between items-center">
-                  <span className="text-label-sm font-label-sm text-on-surface-variant font-bold truncate max-w-[120px]">
-                    {inv.card.name}
-                  </span>
-                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                    inv.status === 'overdue' 
-                      ? 'bg-error-container text-on-error-container' 
-                      : inv.status === 'closed' 
-                      ? 'bg-secondary-fixed text-on-secondary-fixed-variant' 
-                      : 'bg-surface-container-highest text-on-surface-variant'
-                  }`}>
-                    {inv.status === 'overdue' ? 'Vencida' : inv.status === 'closed' ? 'Fechada' : 'Aberta'}
-                  </span>
-                </div>
-                <div>
-                  <p className="text-headline-md font-headline-md font-bold text-on-surface">
-                    R$ {inv.totalAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                  </p>
-                  <p className="text-label-sm font-label-sm text-on-surface-variant flex items-center gap-xs mt-1">
-                    <span className="material-symbols-outlined text-[16px]">calendar_month</span>
-                    Vence {new Date(inv.dueDate).toLocaleDateString('pt-BR')}
-                  </p>
-                </div>
-                <Link 
-                  href="/invoices" 
-                  className="text-label-sm font-label-sm text-secondary hover:underline block pt-xs font-semibold"
-                >
-                  Ver faturas
-                </Link>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Charts & Lists Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-lg">
-        
-        {/* Main Chart Area */}
-        <div className="lg:col-span-2 bg-surface-container-lowest rounded-[22px] p-md shadow-card border border-outline-variant/30 flex flex-col justify-between">
+  const monthlyEvolutionBlock = (
+    <div className="bg-surface-container-lowest rounded-[22px] p-md shadow-card border border-outline-variant/30 flex flex-col justify-between h-full">
           <div className="flex justify-between items-center mb-md">
             <h3 className="text-body-lg font-bold text-on-surface flex items-center gap-sm"><span className="icon-chip w-8! h-8!"><span className="material-symbols-outlined icon-fill">bar_chart</span></span>Evolução Mensal</h3>
             <Link href="/transactions" className="text-label-sm font-bold text-secondary bg-secondary/10 hover:bg-secondary/20 px-sm py-1 rounded-full transition-colors">
@@ -735,10 +751,11 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
             </div>
           </div>
 
-        </div>
+    </div>
+  );
 
-        {/* Donut Chart & Categories */}
-        <div className="bg-surface-container-lowest rounded-[22px] p-md shadow-card border border-outline-variant/30 flex flex-col">
+  const categoryDonutBlock = (
+    <div className="bg-surface-container-lowest rounded-[22px] p-md shadow-card border border-outline-variant/30 flex flex-col h-full">
           <h3 className="text-body-lg font-bold text-on-surface mb-md flex items-center gap-sm"><span className="icon-chip w-8! h-8!"><span className="material-symbols-outlined icon-fill">donut_large</span></span>Gasto por Categoria</h3>
           
           <div className="flex-1 flex flex-col items-center justify-center py-sm">
@@ -750,7 +767,7 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
               <div className="w-32 h-32 bg-surface-container-lowest rounded-full flex items-center justify-center flex-col shadow-[0_0_14px_rgba(0,0,0,0.08)_inset]">
                 <span className="text-label-sm text-on-surface-variant font-medium">Total do Mês</span>
                 <span className="text-body-lg font-extrabold tracking-tight text-on-surface">
-                  R$ {currentMonthSpent.toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
+                  R$ {donutTotalSpent.toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
                 </span>
               </div>
             </div>
@@ -758,7 +775,7 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
 
           <div className="mt-md flex flex-col gap-xs">
             {categoryList.slice(0, 4).map((cat) => {
-              const percent = currentMonthSpent > 0 ? ((cat.amount / currentMonthSpent) * 100).toFixed(0) : '0';
+              const percent = donutTotalSpent > 0 ? ((cat.amount / donutTotalSpent) * 100).toFixed(0) : '0';
               return (
                 <div key={cat.name} className="flex items-center justify-between text-label-md">
                   <div className="flex items-center gap-xs">
@@ -775,12 +792,11 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
               </div>
             )}
           </div>
-        </div>
+    </div>
+  );
 
-      </div>
-
-      {/* Recent Transactions List */}
-      <div className="bg-surface-container-lowest rounded-[22px] shadow-card border border-outline-variant/30 overflow-hidden">
+  const recentTransactionsBlock = (
+    <div className="bg-surface-container-lowest rounded-[22px] shadow-card border border-outline-variant/30 overflow-hidden">
         <div className="p-md border-b border-outline-variant/20 flex justify-between items-center">
           <h3 className="text-body-lg font-bold text-on-surface flex items-center gap-sm"><span className="icon-chip w-8! h-8!"><span className="material-symbols-outlined icon-fill">receipt_long</span></span>Últimas Transações</h3>
           <Link href="/transactions" className="text-label-sm font-bold text-secondary bg-secondary/10 hover:bg-secondary/20 px-sm py-1 rounded-full transition-colors">
@@ -827,7 +843,20 @@ async function DashboardDataWrapper({ userId }: { userId: string }) {
           )}
         </ul>
       </div>
+  );
 
-    </div>
+  return (
+    <DashboardBlocksGrid
+      blocks={{
+        summary_cards: summaryCardsBlock,
+        current_invoice: currentInvoiceBlock,
+        next_invoices: nextInvoicesBlock,
+        monthly_evolution: monthlyEvolutionBlock,
+        category_donut: categoryDonutBlock,
+        recent_transactions: recentTransactionsBlock,
+      }}
+      initialOrder={initialBlockOrder}
+      initialHidden={initialHiddenBlocks}
+    />
   );
 }

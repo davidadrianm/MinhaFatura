@@ -2,8 +2,10 @@ import { getSessionUser } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
 import DebtorsClient from '@/components/DebtorsClient';
 import { redirect } from 'next/navigation';
+import { cookies } from 'next/headers';
 import { Suspense } from 'react';
 import DebtorsSkeleton from '@/components/skeletons/DebtorsSkeleton';
+import { SHOW_TX_BY_INVOICE_KEY } from '@/lib/installment-date';
 
 export const revalidate = 0; // Evita cache em desenvolvimento
 
@@ -36,7 +38,9 @@ async function DebtorsDataWrapper({ userId }: { userId: string }) {
                   description: true,
                   purchaseDate: true,
                   installmentsCount: true,
-                  installmentStart: true
+                  installmentStart: true,
+                  recurrenceType: true,
+                  recurrencePeriod: true
                 }
               },
               card: {
@@ -47,7 +51,8 @@ async function DebtorsDataWrapper({ userId }: { userId: string }) {
               invoice: {
                 select: {
                   referenceMonth: true,
-                  referenceYear: true
+                  referenceYear: true,
+                  dueDate: true
                 }
               }
             }
@@ -81,14 +86,17 @@ async function DebtorsDataWrapper({ userId }: { userId: string }) {
         description: split.installment.transaction.description,
         purchaseDate: split.installment.transaction.purchaseDate.toISOString().split('T')[0],
         installmentsCount: split.installment.transaction.installmentsCount,
-        installmentStart: split.installment.transaction.installmentStart
+        installmentStart: split.installment.transaction.installmentStart,
+        recurrenceType: split.installment.transaction.recurrenceType,
+        recurrencePeriod: split.installment.transaction.recurrencePeriod
       },
       card: {
         name: split.installment.card.name
       },
       invoice: split.installment.invoice ? {
         referenceMonth: split.installment.invoice.referenceMonth,
-        referenceYear: split.installment.invoice.referenceYear
+        referenceYear: split.installment.invoice.referenceYear,
+        dueDate: split.installment.invoice.dueDate.toISOString()
       } : null
     }));
 
@@ -109,5 +117,8 @@ async function DebtorsDataWrapper({ userId }: { userId: string }) {
     };
   });
 
-  return <DebtorsClient initialDebtors={mappedDebtors} />;
+  const cookieStore = await cookies();
+  const initialShowByInvoice = cookieStore.get(SHOW_TX_BY_INVOICE_KEY)?.value === 'true';
+
+  return <DebtorsClient initialDebtors={mappedDebtors} initialShowByInvoice={initialShowByInvoice} />;
 }

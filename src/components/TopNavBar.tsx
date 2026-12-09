@@ -3,6 +3,7 @@
 import { usePathname } from 'next/navigation';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import NotificationBell from './NotificationBell';
 
 // Saudação conforme o horário local do navegador (calculada só no cliente para evitar mismatch de hidratação).
 function useGreeting() {
@@ -116,13 +117,7 @@ export default function TopNavBar({ userName, userAvatar }: TopNavBarProps) {
 
         {/* Action Controls */}
         <div className="flex items-center gap-xs sm:gap-sm shrink-0">
-          <button
-            className="relative w-10 h-10 flex items-center justify-center text-on-surface-variant hover:text-secondary hover:bg-secondary/10 rounded-xl transition-all cursor-pointer"
-            title="Notificações"
-          >
-            <span className="material-symbols-outlined text-[22px]">notifications</span>
-            <span className="absolute top-2 right-2.5 w-2 h-2 rounded-full bg-brand-gradient ring-2 ring-surface-container-lowest" />
-          </button>
+          <NotificationBell />
           <button
             className="hidden sm:flex w-10 h-10 items-center justify-center text-on-surface-variant hover:text-secondary hover:bg-secondary/10 rounded-xl transition-all cursor-pointer"
             title="Ajuda"

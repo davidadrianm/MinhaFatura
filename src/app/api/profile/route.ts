@@ -23,10 +23,16 @@ export async function GET() {
       return NextResponse.json({ success: false, error: 'Usuário não encontrado' }, { status: 404 });
     }
 
-    const cardsCount = await prisma.creditCard.count({ where: { userId: session.userId } });
-    const categoriesCount = await prisma.category.count({ where: { userId: session.userId } });
-    const debtorsCount = await prisma.debtor.count({ where: { userId: session.userId } });
-    const transactionsCount = await prisma.transaction.count({ where: { userId: session.userId } });
+    const [cardsCount, categoriesCount, debtorsCount, transactionsCount, limitAgg] = await Promise.all([
+      prisma.creditCard.count({ where: { userId: session.userId } }),
+      prisma.category.count({ where: { userId: session.userId } }),
+      prisma.debtor.count({ where: { userId: session.userId } }),
+      prisma.transaction.count({ where: { userId: session.userId } }),
+      prisma.creditCard.aggregate({
+        where: { userId: session.userId, isActive: true, parentCardId: null },
+        _sum: { limit: true },
+      }),
+    ]);
 
     return NextResponse.json({
       success: true,
@@ -39,6 +45,7 @@ export async function GET() {
         categories: categoriesCount,
         debtors: debtorsCount,
         transactions: transactionsCount,
+        totalLimit: limitAgg._sum.limit ?? 0,
       },
     });
   } catch (error) {

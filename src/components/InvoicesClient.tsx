@@ -219,6 +219,7 @@ export default function InvoicesClient({ initialInvoices, cards }: InvoicesClien
       
       let statusText = 'Aberta';
       if (inv.status === 'paid') statusText = 'Pago';
+      else if (inv.status === 'due_today') statusText = 'Vence hoje';
       else if (inv.status === 'closed') statusText = 'Fechada';
       else if (inv.status === 'overdue') statusText = 'Vencida';
       
@@ -293,6 +294,7 @@ export default function InvoicesClient({ initialInvoices, cards }: InvoicesClien
           }
           return inv;
         }));
+        window.dispatchEvent(new Event('notifications-prefs-updated'));
         router.refresh();
       } else {
         await alert(data.error || 'Erro ao pagar fatura.', { type: 'error' });
@@ -336,7 +338,10 @@ export default function InvoicesClient({ initialInvoices, cards }: InvoicesClien
 
   const filteredInvoices = invoices.filter((inv) => {
     const matchesCard = filterCard === 'all' || inv.card.id === filterCard;
-    const matchesStatus = filterStatus === 'all' || inv.status === filterStatus;
+    const matchesStatus =
+      filterStatus === 'all' ||
+      inv.status === filterStatus ||
+      (filterStatus === 'closed' && inv.status === 'due_today');
     const matchesMonth = matchMonthFilter(filterMonth, inv);
     return matchesCard && matchesStatus && matchesMonth;
   });
@@ -347,6 +352,12 @@ export default function InvoicesClient({ initialInvoices, cards }: InvoicesClien
         return (
           <span className="bg-tertiary-fixed text-on-tertiary-container text-[10px] font-bold px-2.5 py-1 rounded-full uppercase select-none">
             Pago
+          </span>
+        );
+      case 'due_today':
+        return (
+          <span className="bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30 text-[10px] font-bold px-2.5 py-1 rounded-full uppercase select-none whitespace-nowrap">
+            Vence hoje
           </span>
         );
       case 'closed':
